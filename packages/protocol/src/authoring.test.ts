@@ -129,6 +129,87 @@ describe("authoring wire contract", () => {
 		});
 	});
 
+	it("matches Effect Schema for invalid values and strips excess properties via fallback", () => {
+		const baseV2 = {
+			authority: { kind: "project_files", packageName: "/Game/Fixture/DT_Empty" },
+			completeness: "complete",
+			contract: { name: "unreal-authoring", version: { major: 2, minor: 1 } },
+			diagnostics: [],
+			fingerprint: { status: "unavailable", reason: "none" },
+			producer: { name: "uasset-parser", version: "7" },
+			table: {
+				kind: "data_table",
+				objectPath: "/Game/Fixture/DT_Empty.DT_Empty",
+				packageName: "/Game/Fixture/DT_Empty",
+				parentTables: [],
+				rows: [
+					{
+						id: "row:A",
+						name: "A",
+						fields: [
+							{
+								name: "F",
+								typeName: "FloatProperty",
+								value: { kind: "float", value: "nan" }
+							}
+						]
+					}
+				],
+				rowStruct: "/Script/Fixture.Row",
+				schema: { status: "unavailable", reason: "none" }
+			}
+		};
+
+		expect(decodeAuthoringTableSnapshot(baseV2)).toEqual(baseV2);
+		const withExcess = decodeAuthoringTableSnapshot({ ...baseV2, unexpected: 123 });
+		expect("unexpected" in withExcess).toBe(false);
+
+		for (const invalid of [
+			{ ...baseV2, contract: { name: "unreal-authoring", version: { major: 3, minor: 0 } } },
+			{ ...baseV2, completeness: "broken" },
+			{
+				...baseV2,
+				table: {
+					...baseV2.table,
+					rows: [
+						{
+							id: "row:A",
+							name: "A",
+							fields: [
+								{
+									name: "F",
+									typeName: "FloatProperty",
+									value: { kind: "float", value: Number.POSITIVE_INFINITY }
+								}
+							]
+						}
+					]
+				}
+			},
+			{
+				...baseV2,
+				table: {
+					...baseV2.table,
+					rows: [
+						{
+							id: "row:A",
+							name: "A",
+							fields: [
+								{
+									name: "F",
+									typeName: "StructProperty",
+									value: { kind: "unsupported", reason: "x", byteSize: -1 }
+								}
+							]
+						}
+					]
+				}
+			}
+		]) {
+			expect(() => decodeAuthoringTableSnapshot(invalid)).toThrow();
+		}
+	});
+
 	it("keeps the runtime schemas conformant with the language-neutral contracts", async () => {
 		const check = async (version: "v1" | "v2", name: string, contract: Schema.Top) => {
 			const path = fileURLToPath(

@@ -11,8 +11,10 @@ import {
 	recordObservatoryCadence,
 	recordObservatoryPacket,
 	recordObservatoryPaintDuration,
+	recordUassetOperation,
 	RuntimeHealthService,
-	runtimeObservabilityLayer
+	runtimeObservabilityLayer,
+	uassetMetrics
 } from "./index.js";
 
 it.effect("captures a named domain operation through the real runtime telemetry layer", () => {
@@ -88,6 +90,62 @@ it.effect("updates Observatory packet and paint metrics", () =>
 		expect(afterPackets.count - beforePackets.count).toBe(1);
 		expect(afterPaint.count - beforePaint.count).toBe(1);
 		expect(sampleHz.value).toBe(60);
+	})
+);
+
+it.effect("updates bounded UAsset parse operation metrics", () =>
+	Effect.gen(function* () {
+		const inspectOk = Metric.withAttributes(uassetMetrics.operations, {
+			operation: "inspect",
+			outcome: "ok"
+		});
+		const inspectDuration = Metric.withAttributes(uassetMetrics.duration, {
+			operation: "inspect",
+			outcome: "ok"
+		});
+		const inspectErrors = Metric.withAttributes(uassetMetrics.errors, {
+			operation: "inspect"
+		});
+		const inspectBytes = Metric.withAttributes(uassetMetrics.payloadBytes, {
+			operation: "inspect"
+		});
+		const inspectDecodeErrors = Metric.withAttributes(uassetMetrics.decodeErrors, {
+			operation: "inspect"
+		});
+		const beforeOk = yield* Metric.value(inspectOk);
+		const beforeErrors = yield* Metric.value(inspectErrors);
+		const beforeBytes = yield* Metric.value(inspectBytes);
+		const beforeDecodeErrors = yield* Metric.value(inspectDecodeErrors);
+
+		yield* recordUassetOperation({
+			durationMs: 12.5,
+			operation: "inspect",
+			outcome: "ok",
+			payloadBytes: 4096
+		});
+		yield* recordUassetOperation({
+			decodeErrors: 2,
+			durationMs: 8,
+			operation: "inspect",
+			outcome: "partial",
+			payloadBytes: 1024
+		});
+		yield* recordUassetOperation({
+			durationMs: 3,
+			operation: "inspect",
+			outcome: "error"
+		});
+
+		const afterOk = yield* Metric.value(inspectOk);
+		const afterDuration = yield* Metric.value(inspectDuration);
+		const afterErrors = yield* Metric.value(inspectErrors);
+		const afterBytes = yield* Metric.value(inspectBytes);
+		const afterDecodeErrors = yield* Metric.value(inspectDecodeErrors);
+		expect(afterOk.count - beforeOk.count).toBe(1);
+		expect(afterDuration.count).toBeGreaterThanOrEqual(1);
+		expect(afterErrors.count - beforeErrors.count).toBe(1);
+		expect(afterBytes.count - beforeBytes.count).toBe(5120);
+		expect(afterDecodeErrors.count - beforeDecodeErrors.count).toBe(2);
 	})
 );
 

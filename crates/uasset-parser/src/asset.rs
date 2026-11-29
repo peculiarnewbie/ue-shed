@@ -1,14 +1,14 @@
 //! Asset-level decoders.
 
+use std::collections::HashMap;
 use std::fmt;
 
-use crate::archive::{ArchiveError, ArchiveErrorKind, Guid, NameRef, Span};
-use crate::codec::{DecodeContext, decode_property_stream_values};
-use crate::package::{Export, ObjectPath, Package, PackageError, PackageIndex};
-use crate::property::{
-    PropertyError, PropertyErrorKind, PropertyStream, PropertyValue, read_tagged_property_stream,
-    read_uobject_tagged_property_stream,
+use crate::archive::{ArchiveError, ArchiveErrorKind, ErrorPath, Guid, NameRef, Span};
+use crate::codec::{
+    DecodeContext, decode_tagged_property_stream, decode_uobject_tagged_property_stream,
 };
+use crate::package::{Export, ObjectPath, Package, PackageError, PackageIndex};
+use crate::property::{PropertyError, PropertyErrorKind, PropertyStream, PropertyValue};
 use crate::schema::SchemaProvider;
 
 pub struct AssetDecodeContext<'a> {
@@ -422,8 +422,9 @@ impl AssetDecoder for DataTableDecoder {
         let row_struct = row_struct_path(context.package, &properties);
         let parent_tables = parent_tables_paths(context.package, &properties);
 
+        let export_root = ErrorPath::Root(export.object_path.as_str());
         let data_marker_offset = reader.tell();
-        let data_marker = reader.read_i32(&format!("{}.Data.Marker", export.object_path))?;
+        let data_marker = reader.read_i32(&export_root.field("Data").field("Marker"))?;
         if data_marker != 0 {
             return Err(AssetError::new(
                 AssetErrorKind::MalformedData,
@@ -433,30 +434,31 @@ impl AssetDecoder for DataTableDecoder {
             ));
         }
 
+        let rows_root = export_root.field("Rows");
+        let rows_count_path = rows_root.field("Count");
         let row_count_offset = reader.tell();
-        let row_count = reader.read_i32(&format!("{}.Rows.Count", export.object_path))?;
+        let row_count = reader.read_i32(&rows_count_path)?;
         if row_count < 0 {
             return Err(AssetError::new(
                 AssetErrorKind::MalformedData,
                 format!("negative DataTable row count {row_count} at byte {row_count_offset}"),
             ));
         }
-        let capacity = reader.checked_vec_capacity::<DataTableRow>(
-            usize::try_from(row_count).expect("i32 fits in usize"),
-            8,
-            &format!("{}.Rows.Count", export.object_path),
-        )?;
+        let capacity =
+            reader.checked_vec_capacity::<DataTableRow>(row_count as usize, 8, &rows_count_path)?;
         let mut rows = Vec::with_capacity(capacity);
-        for index in 0..row_count {
-            let row_path = format!("{}.Rows[{index}]", export.object_path);
-            let name = reader.read_name_ref(&format!("{row_path}.Name"))?;
-            let mut row_properties = read_tagged_property_stream(
+        let mut prop_capacity_hint = 0usize;
+        for index in 0..row_count as usize {
+            let row_path = rows_root.index(index);
+            let name = reader.read_name_ref(&row_path.field("Name"))?;
+            let row_properties = decode_tagged_property_stream(
                 &mut reader,
-                &context.package.summary.versions,
-                &context.package.names,
-                &format!("{row_path}.Value"),
+                &decode_context,
+                &row_path.field("Value"),
+                prop_capacity_hint,
+                0,
             )?;
-            decode_property_stream_values(context.source, &mut row_properties, &decode_context)?;
+            prop_capacity_hint = row_properties.records.len();
             rows.push(DataTableRow {
                 name,
                 properties: row_properties,
@@ -518,8 +520,9 @@ impl AssetDecoder for CurveTableDecoder {
         }
 
         let (properties, mut reader) = decode_uobject_properties(export, context)?;
+        let export_root = ErrorPath::Root(export.object_path.as_str());
         let footer_offset = reader.tell();
-        let footer = reader.read_i32(&format!("{}.ExportFooter", export.object_path))?;
+        let footer = reader.read_i32(&export_root.field("ExportFooter"))?;
         if footer != 0 {
             return Err(AssetError::new(
                 AssetErrorKind::MalformedData,
@@ -529,8 +532,10 @@ impl AssetDecoder for CurveTableDecoder {
             ));
         }
 
+        let rows_root = export_root.field("Rows");
+        let rows_count_path = rows_root.field("Count");
         let row_count_offset = reader.tell();
-        let row_count = reader.read_i32(&format!("{}.Rows.Count", export.object_path))?;
+        let row_count = reader.read_i32(&rows_count_path)?;
         if row_count < 0 {
             return Err(AssetError::new(
                 AssetErrorKind::MalformedData,
@@ -538,7 +543,7 @@ impl AssetDecoder for CurveTableDecoder {
             ));
         }
 
-        let raw_mode = reader.read_u8(&format!("{}.Mode", export.object_path))?;
+        let raw_mode = reader.read_u8(&export_root.field("Mode"))?;
         let mode = match raw_mode {
             0 => CurveTableMode::Empty,
             1 => CurveTableMode::SimpleCurves,
@@ -551,19 +556,19 @@ impl AssetDecoder for CurveTableDecoder {
             }
         };
         let capacity = reader.checked_vec_capacity::<CurveTableRow>(
-            usize::try_from(row_count).expect("i32 fits in usize"),
+            row_count as usize,
             16,
-            &format!("{}.Rows.Count", export.object_path),
+            &rows_count_path,
         )?;
         let mut rows = Vec::with_capacity(capacity);
-        for index in 0..row_count {
-            let row_path = format!("{}.Rows[{index}]", export.object_path);
-            let name = reader.read_name_ref(&format!("{row_path}.Name"))?;
-            let stream = read_tagged_property_stream(
+        for index in 0..row_count as usize {
+            let row_path = rows_root.index(index);
+            let name = reader.read_name_ref(&row_path.field("Name"))?;
+            let stream = read_tagged_property_stream_with_path(
                 &mut reader,
                 &context.package.summary.versions,
                 &context.package.names,
-                &format!("{row_path}.Curve"),
+                &row_path.field("Curve"),
             )?;
             let keys = match mode {
                 CurveTableMode::Empty => Vec::new(),
@@ -662,8 +667,9 @@ impl AssetDecoder for StringTableDecoder {
         }
 
         let (_properties, mut reader) = decode_uobject_properties(export, context)?;
+        let export_root = ErrorPath::Root(export.object_path.as_str());
         let footer_offset = reader.tell();
-        let footer = reader.read_i32(&format!("{}.ExportFooter", export.object_path))?;
+        let footer = reader.read_i32(&export_root.field("ExportFooter"))?;
         if footer != 0 {
             return Err(AssetError::new(
                 AssetErrorKind::MalformedData,
@@ -673,9 +679,11 @@ impl AssetDecoder for StringTableDecoder {
             ));
         }
 
-        let namespace = reader.read_fstring(&format!("{}.Namespace", export.object_path))?;
+        let namespace = reader.read_fstring(&export_root.field("Namespace"))?;
+        let entries_root = export_root.field("Entries");
+        let entries_count_path = entries_root.field("Count");
         let entry_count_offset = reader.tell();
-        let entry_count = reader.read_i32(&format!("{}.Entries.Count", export.object_path))?;
+        let entry_count = reader.read_i32(&entries_count_path)?;
         if entry_count < 0 {
             return Err(AssetError::new(
                 AssetErrorKind::MalformedData,
@@ -685,19 +693,19 @@ impl AssetDecoder for StringTableDecoder {
             ));
         }
         let capacity = reader.checked_vec_capacity::<StringTableEntry>(
-            usize::try_from(entry_count).expect("i32 fits in usize"),
+            entry_count as usize,
             8,
-            &format!("{}.Entries.Count", export.object_path),
+            &entries_count_path,
         )?;
         let mut entries = Vec::with_capacity(capacity);
-        for index in 0..entry_count {
-            let entry_path = format!("{}.Entries[{index}]", export.object_path);
-            let key = reader.read_fstring(&format!("{entry_path}.Key"))?;
-            let source = reader.read_fstring(&format!("{entry_path}.SourceString"))?;
+        for index in 0..entry_count as usize {
+            let entry_path = entries_root.index(index);
+            let key = reader.read_fstring(&entry_path.field("Key"))?;
+            let source = reader.read_fstring(&entry_path.field("SourceString"))?;
             entries.push(StringTableEntry { key, source });
         }
 
-        let metadata_count = reader.read_i32(&format!("{}.MetaData.Count", export.object_path))?;
+        let metadata_count = reader.read_i32(&export_root.field("MetaData").field("Count"))?;
         if metadata_count != 0 {
             return Err(AssetError::new(
                 AssetErrorKind::UnsupportedCapability,
@@ -816,10 +824,7 @@ impl AssetDecoder for EnumDecoder {
             .map(|(name, value)| EnumEntry {
                 name,
                 value,
-                display_name: display_names
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, source)| source.clone()),
+                display_name: display_names.get(&name).cloned(),
             })
             .collect();
 
@@ -833,18 +838,18 @@ impl AssetDecoder for EnumDecoder {
 }
 
 /// Collects the `DisplayNameMap` (`TMap<FName, FText>`) entries from a decoded
-/// `UUserDefinedEnum` property stream as `(qualified name, display string)`
-/// pairs. Returns empty when the map is absent or carries unexpected value types.
-fn display_name_map(package: &Package, properties: &PropertyStream) -> Vec<(NameRef, String)> {
+/// `UUserDefinedEnum` property stream as a map of `qualified name -> display string`.
+/// Returns empty when the map is absent or carries unexpected value types.
+fn display_name_map(package: &Package, properties: &PropertyStream) -> HashMap<NameRef, String> {
     let Some(record) = properties
         .records
         .iter()
-        .find(|record| package.resolve_name(record.name).as_deref() == Some("DisplayNameMap"))
+        .find(|record| package.name_eq(record.name, "DisplayNameMap"))
     else {
-        return Vec::new();
+        return HashMap::new();
     };
     let PropertyValue::Map(entries) = &record.value else {
-        return Vec::new();
+        return HashMap::new();
     };
     entries
         .iter()
@@ -949,18 +954,19 @@ impl AssetDecoder for StructDecoder {
 
         // UUserDefinedStruct::Serialize: the default struct instance, serialized
         // as a tagged-property stream.
-        let mut default_values = read_tagged_property_stream(
-            &mut reader,
-            &context.package.summary.versions,
-            &context.package.names,
-            &format!("{}.DefaultInstance", export.object_path),
-        )?;
         let decode_context = DecodeContext {
             package: context.package,
             versions: &context.package.summary.versions,
             schemas: context.schemas,
         };
-        decode_property_stream_values(context.source, &mut default_values, &decode_context)?;
+        let export_root = ErrorPath::Root(export.object_path.as_str());
+        let default_values = decode_tagged_property_stream(
+            &mut reader,
+            &decode_context,
+            &export_root.field("DefaultInstance"),
+            0,
+            0,
+        )?;
 
         if reader.remaining() != 0 {
             return Err(AssetError::new(
@@ -1365,19 +1371,35 @@ fn decode_uobject_properties<'a>(
             .map_err(AssetError::from)?;
     }
 
-    let mut properties = read_uobject_tagged_property_stream(
-        &mut reader,
-        &context.package.summary.versions,
-        &context.package.names,
-        export.object_path.as_str(),
-    )?;
+    let export_root = ErrorPath::Root(export.object_path.as_str());
     let decode_context = DecodeContext {
         package: context.package,
         versions: &context.package.summary.versions,
         schemas: context.schemas,
     };
-    decode_property_stream_values(context.source, &mut properties, &decode_context)?;
+    let properties =
+        decode_uobject_tagged_property_stream(&mut reader, &decode_context, &export_root)?;
     Ok((properties, reader))
+}
+
+fn read_tagged_property_stream_with_path(
+    reader: &mut crate::archive::Reader<'_>,
+    versions: &crate::version::VersionContext,
+    names: &[String],
+    path: &ErrorPath<'_>,
+) -> Result<PropertyStream, PropertyError> {
+    crate::property::read_tagged_property_stream_with_decoder(
+        reader,
+        versions,
+        names,
+        path,
+        0,
+        |_, _, _, _| {
+            Ok(PropertyValue::Raw {
+                reason: crate::property::RawReason::UnsupportedType,
+            })
+        },
+    )
 }
 
 /// UE5 editor exports may append a zero `i32` object-guid slot after tagged
@@ -1473,43 +1495,43 @@ fn decode_simple_curve_keys(
     source: &[u8],
     package: &Package,
     stream: &PropertyStream,
-    path: &str,
+    path: &ErrorPath<'_>,
 ) -> Result<Vec<CurveKey>, AssetError> {
     let Some(record) = stream
         .records
         .iter()
-        .find(|record| package.resolve_name(record.name).as_deref() == Some("Keys"))
+        .find(|record| package.name_eq(record.name, "Keys"))
     else {
         return Ok(Vec::new());
     };
-    if package.resolve_name(record.type_name.name).as_deref() != Some("ArrayProperty") {
+    if !package.name_eq(record.type_name.name, "ArrayProperty") {
         return Err(AssetError::new(
             AssetErrorKind::MalformedData,
             format!("{path}.Keys is not an ArrayProperty"),
         ));
     }
 
+    let keys_root = path.field("Keys");
     let reader = crate::archive::Reader::new(source);
     let mut payload = reader
-        .bounded(record.payload, &format_args!("{path}.Keys.Payload"))
+        .bounded(record.payload, &keys_root.field("Payload"))
         .map_err(AssetError::from)?;
-    let count = payload.read_i32(&format_args!("{path}.Keys.Count"))?;
+    let count_path = keys_root.field("Count");
+    let count = payload.read_i32(&count_path)?;
     if count < 0 {
         return Err(AssetError::new(
             AssetErrorKind::MalformedData,
             format!("negative SimpleCurve key count {count}"),
         ));
     }
-    let capacity = payload.checked_vec_capacity::<CurveKey>(
-        usize::try_from(count).expect("i32 fits in usize"),
-        8,
-        &format_args!("{path}.Keys.Count"),
-    )?;
+    let capacity = payload.checked_vec_capacity::<CurveKey>(count as usize, 8, &count_path)?;
     let mut keys = Vec::with_capacity(capacity);
-    for index in 0..count {
+    for index in 0..count as usize {
+        let key_path = keys_root.index(index);
+        let bytes = payload.read_array::<8>(&key_path)?;
         keys.push(CurveKey::Simple(SimpleCurveKey {
-            time: payload.read_f32(&format_args!("{path}.Keys[{index}].Time"))?,
-            value: payload.read_f32(&format_args!("{path}.Keys[{index}].Value"))?,
+            time: f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            value: f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
         }));
     }
     if payload.remaining() != 0 {
@@ -1528,54 +1550,50 @@ fn decode_rich_curve_keys(
     source: &[u8],
     package: &Package,
     stream: &PropertyStream,
-    path: &str,
+    path: &ErrorPath<'_>,
 ) -> Result<Vec<CurveKey>, AssetError> {
     let Some(record) = stream
         .records
         .iter()
-        .find(|record| package.resolve_name(record.name).as_deref() == Some("Keys"))
+        .find(|record| package.name_eq(record.name, "Keys"))
     else {
         return Ok(Vec::new());
     };
-    if package.resolve_name(record.type_name.name).as_deref() != Some("ArrayProperty") {
+    if !package.name_eq(record.type_name.name, "ArrayProperty") {
         return Err(AssetError::new(
             AssetErrorKind::MalformedData,
             format!("{path}.Keys is not an ArrayProperty"),
         ));
     }
 
+    let keys_root = path.field("Keys");
     let reader = crate::archive::Reader::new(source);
     let mut payload = reader
-        .bounded(record.payload, &format_args!("{path}.Keys.Payload"))
+        .bounded(record.payload, &keys_root.field("Payload"))
         .map_err(AssetError::from)?;
-    let count = payload.read_i32(&format_args!("{path}.Keys.Count"))?;
+    let count_path = keys_root.field("Count");
+    let count = payload.read_i32(&count_path)?;
     if count < 0 {
         return Err(AssetError::new(
             AssetErrorKind::MalformedData,
             format!("negative RichCurve key count {count}"),
         ));
     }
-    let capacity = payload.checked_vec_capacity::<CurveKey>(
-        usize::try_from(count).expect("i32 fits in usize"),
-        27,
-        &format_args!("{path}.Keys.Count"),
-    )?;
+    let capacity = payload.checked_vec_capacity::<CurveKey>(count as usize, 27, &count_path)?;
     let mut keys = Vec::with_capacity(capacity);
-    for index in 0..count {
+    for index in 0..count as usize {
+        let key_path = keys_root.index(index);
+        let bytes = payload.read_array::<27>(&key_path)?;
         keys.push(CurveKey::Rich(RichCurveKey {
-            interp_mode: payload.read_u8(&format_args!("{path}.Keys[{index}].InterpMode"))?,
-            tangent_mode: payload.read_u8(&format_args!("{path}.Keys[{index}].TangentMode"))?,
-            tangent_weight_mode: payload
-                .read_u8(&format_args!("{path}.Keys[{index}].TangentWeightMode"))?,
-            time: payload.read_f32(&format_args!("{path}.Keys[{index}].Time"))?,
-            value: payload.read_f32(&format_args!("{path}.Keys[{index}].Value"))?,
-            arrive_tangent: payload
-                .read_f32(&format_args!("{path}.Keys[{index}].ArriveTangent"))?,
-            arrive_tangent_weight: payload
-                .read_f32(&format_args!("{path}.Keys[{index}].ArriveTangentWeight"))?,
-            leave_tangent: payload.read_f32(&format_args!("{path}.Keys[{index}].LeaveTangent"))?,
-            leave_tangent_weight: payload
-                .read_f32(&format_args!("{path}.Keys[{index}].LeaveTangentWeight"))?,
+            interp_mode: bytes[0],
+            tangent_mode: bytes[1],
+            tangent_weight_mode: bytes[2],
+            time: f32::from_le_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]),
+            value: f32::from_le_bytes([bytes[7], bytes[8], bytes[9], bytes[10]]),
+            arrive_tangent: f32::from_le_bytes([bytes[11], bytes[12], bytes[13], bytes[14]]),
+            arrive_tangent_weight: f32::from_le_bytes([bytes[15], bytes[16], bytes[17], bytes[18]]),
+            leave_tangent: f32::from_le_bytes([bytes[19], bytes[20], bytes[21], bytes[22]]),
+            leave_tangent_weight: f32::from_le_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]),
         }));
     }
     if payload.remaining() != 0 {
@@ -1594,7 +1612,7 @@ fn parent_tables_paths(package: &Package, properties: &PropertyStream) -> Vec<Ob
     let Some(record) = properties
         .records
         .iter()
-        .find(|record| package.resolve_name(record.name).as_deref() == Some("ParentTables"))
+        .find(|record| package.name_eq(record.name, "ParentTables"))
     else {
         return Vec::new();
     };
@@ -1620,7 +1638,7 @@ fn row_struct_path(package: &Package, properties: &PropertyStream) -> Option<Obj
     let record = properties
         .records
         .iter()
-        .find(|record| package.resolve_name(record.name).as_deref() == Some("RowStruct"))?;
+        .find(|record| package.name_eq(record.name, "RowStruct"))?;
     let PropertyValue::ObjectRef(index) = record.value else {
         return None;
     };

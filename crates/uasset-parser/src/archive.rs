@@ -208,12 +208,54 @@ impl NameRef {
     }
 }
 
+/// Zero-allocation stack-chained field path for error reporting.
+///
+/// Only formatted into a `String` inside cold error constructors.
+#[derive(Clone, Copy)]
+pub(crate) enum ErrorPath<'a> {
+    Root(&'a str),
+    Display(&'a dyn fmt::Display),
+    Field(&'a ErrorPath<'a>, &'static str),
+    Index(&'a ErrorPath<'a>, usize),
+}
+
+impl<'a> ErrorPath<'a> {
+    #[inline]
+    pub(crate) const fn field(&'a self, name: &'static str) -> Self {
+        Self::Field(self, name)
+    }
+
+    #[inline]
+    pub(crate) const fn index(&'a self, index: usize) -> Self {
+        Self::Index(self, index)
+    }
+}
+
+impl fmt::Display for ErrorPath<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Root(root) => formatter.write_str(root),
+            Self::Display(value) => value.fmt(formatter),
+            Self::Field(parent, field) => {
+                parent.fmt(formatter)?;
+                formatter.write_str(".")?;
+                formatter.write_str(field)
+            }
+            Self::Index(parent, index) => {
+                parent.fmt(formatter)?;
+                write!(formatter, "[{index}]")
+            }
+        }
+    }
+}
+
 /// Cursor over an immutable source region. Every operation is bounded by `span`.
 #[derive(Clone, Debug)]
 pub struct Reader<'a> {
     source: &'a [u8],
-    span: Span,
-    position: u64,
+    span_start: usize,
+    span_end: usize,
+    pos: usize,
     limits: ArchiveLimits,
 }
 
@@ -227,29 +269,30 @@ impl<'a> Reader<'a> {
     pub fn with_limits(source: &'a [u8], limits: ArchiveLimits) -> Self {
         Self {
             source,
-            span: Span {
-                offset: 0,
-                len: u64::try_from(source.len()).expect("usize always fits in u64"),
-            },
-            position: 0,
+            span_start: 0,
+            span_end: source.len(),
+            pos: 0,
             limits,
         }
     }
 
     #[must_use]
     pub const fn span(&self) -> Span {
-        self.span
+        Span {
+            offset: self.span_start as u64,
+            len: (self.span_end - self.span_start) as u64,
+        }
     }
 
     /// Returns the absolute cursor offset.
     #[must_use]
     pub const fn tell(&self) -> u64 {
-        self.position
+        self.pos as u64
     }
 
     #[must_use]
     pub const fn remaining(&self) -> u64 {
-        self.span.end() - self.position
+        (self.span_end - self.pos) as u64
     }
 
     pub fn seek(
@@ -257,129 +300,168 @@ impl<'a> Reader<'a> {
         absolute_offset: u64,
         path: &(impl fmt::Display + ?Sized),
     ) -> Result<(), ArchiveError> {
-        if absolute_offset < self.span.offset || absolute_offset > self.span.end() {
-            return Err(ArchiveError::new(
-                ArchiveErrorKind::InvalidSeek,
-                self.position,
-                path,
-                format!(
-                    "target {absolute_offset} is outside bounded span {}..{}",
-                    self.span.offset,
-                    self.span.end()
-                ),
-            ));
+        let Ok(offset) = usize::try_from(absolute_offset) else {
+            return Err(self.invalid_seek_error(absolute_offset, path));
+        };
+        if offset < self.span_start || offset > self.span_end {
+            return Err(self.invalid_seek_error(absolute_offset, path));
         }
-        self.position = absolute_offset;
+        self.pos = offset;
         Ok(())
     }
 
+    #[inline]
     pub fn skip(
         &mut self,
         byte_count: u64,
         path: &(impl fmt::Display + ?Sized),
     ) -> Result<(), ArchiveError> {
-        let target = self.position.checked_add(byte_count).ok_or_else(|| {
-            ArchiveError::new(
-                ArchiveErrorKind::IntegerOverflow,
-                self.position,
-                path,
-                format!("skip length {byte_count} overflows the cursor"),
-            )
-        })?;
+        let Some(target) = (self.pos as u64).checked_add(byte_count) else {
+            return Err(self.skip_overflow_error(byte_count, path));
+        };
         self.seek(target, path)
     }
 
     /// Creates an independently positioned child reader inside this reader's region.
+    #[inline]
     pub fn bounded(
         &self,
         span: Span,
         path: &(impl fmt::Display + ?Sized),
     ) -> Result<Self, ArchiveError> {
-        if span.offset < self.span.offset || span.end() > self.span.end() {
-            return Err(ArchiveError::new(
-                ArchiveErrorKind::OutOfBounds,
-                span.offset,
-                path,
-                format!(
-                    "child span {}..{} is outside parent span {}..{}",
-                    span.offset,
-                    span.end(),
-                    self.span.offset,
-                    self.span.end()
-                ),
-            ));
+        let Ok(start) = usize::try_from(span.offset) else {
+            return Err(self.bounded_out_of_bounds_error(span, path));
+        };
+        let Ok(end) = usize::try_from(span.end()) else {
+            return Err(self.bounded_out_of_bounds_error(span, path));
+        };
+        if start < self.span_start || end > self.span_end {
+            return Err(self.bounded_out_of_bounds_error(span, path));
         }
         Ok(Self {
             source: self.source,
-            span,
-            position: span.offset,
+            span_start: start,
+            span_end: end,
+            pos: start,
             limits: self.limits,
         })
     }
 
     /// Takes the next `byte_count` bytes as a child reader and advances this reader.
+    #[inline]
     pub fn take_bounded(
         &mut self,
         byte_count: u64,
         path: &(impl fmt::Display + ?Sized),
     ) -> Result<Self, ArchiveError> {
-        let span = Span::new(self.position, byte_count)?;
+        let span = Span::new(self.pos as u64, byte_count)?;
         let child = self.bounded(span, path)?;
-        self.position = span.end();
+        self.pos = child.span_end;
         Ok(child)
     }
 
+    #[inline]
     pub fn read_bytes(
         &mut self,
         byte_count: usize,
         path: &(impl fmt::Display + ?Sized),
     ) -> Result<&'a [u8], ArchiveError> {
-        let byte_count_u64 = u64::try_from(byte_count).map_err(|_| {
-            ArchiveError::new(
-                ArchiveErrorKind::IntegerOverflow,
-                self.position,
-                path,
-                format!("byte count {byte_count} does not fit in u64"),
-            )
-        })?;
-        let end = self.position.checked_add(byte_count_u64).ok_or_else(|| {
-            ArchiveError::new(
-                ArchiveErrorKind::IntegerOverflow,
-                self.position,
-                path,
-                format!("read length {byte_count} overflows the cursor"),
-            )
-        })?;
-        if end > self.span.end() {
-            return Err(ArchiveError::new(
-                ArchiveErrorKind::OutOfBounds,
-                self.position,
-                path,
-                format!(
-                    "requested {byte_count} bytes with only {} remaining",
-                    self.remaining()
-                ),
-            ));
+        let Some(end) = self.pos.checked_add(byte_count) else {
+            return Err(self.read_overflow_error(byte_count, path));
+        };
+        if end > self.span_end {
+            return Err(self.read_out_of_bounds_error(byte_count, path));
         }
+        let start = self.pos;
+        self.pos = end;
+        Ok(&self.source[start..end])
+    }
 
-        let start_index = usize::try_from(self.position).map_err(|_| {
-            ArchiveError::new(
-                ArchiveErrorKind::IntegerOverflow,
-                self.position,
-                path,
-                "source offset does not fit in usize",
-            )
-        })?;
-        let end_index = usize::try_from(end).map_err(|_| {
-            ArchiveError::new(
-                ArchiveErrorKind::IntegerOverflow,
-                self.position,
-                path,
-                "source end offset does not fit in usize",
-            )
-        })?;
-        self.position = end;
-        Ok(&self.source[start_index..end_index])
+    #[cold]
+    #[inline(never)]
+    fn invalid_seek_error(
+        &self,
+        absolute_offset: u64,
+        path: &(impl fmt::Display + ?Sized),
+    ) -> ArchiveError {
+        ArchiveError::new(
+            ArchiveErrorKind::InvalidSeek,
+            self.tell(),
+            path,
+            format!(
+                "target {absolute_offset} is outside bounded span {}..{}",
+                self.span_start, self.span_end
+            ),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn skip_overflow_error(
+        &self,
+        byte_count: u64,
+        path: &(impl fmt::Display + ?Sized),
+    ) -> ArchiveError {
+        ArchiveError::new(
+            ArchiveErrorKind::IntegerOverflow,
+            self.tell(),
+            path,
+            format!("skip length {byte_count} overflows the cursor"),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bounded_out_of_bounds_error(
+        &self,
+        span: Span,
+        path: &(impl fmt::Display + ?Sized),
+    ) -> ArchiveError {
+        ArchiveError::new(
+            ArchiveErrorKind::OutOfBounds,
+            span.offset,
+            path,
+            format!(
+                "child span {}..{} is outside parent span {}..{}",
+                span.offset,
+                span.end(),
+                self.span_start,
+                self.span_end
+            ),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_overflow_error(
+        &self,
+        byte_count: usize,
+        path: &(impl fmt::Display + ?Sized),
+    ) -> ArchiveError {
+        ArchiveError::new(
+            ArchiveErrorKind::IntegerOverflow,
+            self.tell(),
+            path,
+            format!("read length {byte_count} overflows the cursor"),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_out_of_bounds_error(
+        &self,
+        byte_count: usize,
+        path: &(impl fmt::Display + ?Sized),
+    ) -> ArchiveError {
+        ArchiveError::new(
+            ArchiveErrorKind::OutOfBounds,
+            self.tell(),
+            path,
+            format!(
+                "requested {byte_count} bytes with only {} remaining",
+                self.remaining()
+            ),
+        )
     }
 
     #[inline]
@@ -387,6 +469,7 @@ impl<'a> Reader<'a> {
         Ok(self.read_bytes(1, path)?[0])
     }
 
+    #[inline]
     pub fn read_i8(&mut self, path: &(impl fmt::Display + ?Sized)) -> Result<i8, ArchiveError> {
         Ok(i8::from_le_bytes([self.read_u8(path)?]))
     }
@@ -396,6 +479,7 @@ impl<'a> Reader<'a> {
         Ok(u16::from_le_bytes(self.read_array(path)?))
     }
 
+    #[inline]
     pub fn read_i16(&mut self, path: &(impl fmt::Display + ?Sized)) -> Result<i16, ArchiveError> {
         Ok(i16::from_le_bytes(self.read_array(path)?))
     }
@@ -405,6 +489,7 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes(self.read_array(path)?))
     }
 
+    #[inline]
     pub fn read_i32(&mut self, path: &(impl fmt::Display + ?Sized)) -> Result<i32, ArchiveError> {
         Ok(i32::from_le_bytes(self.read_array(path)?))
     }
@@ -414,19 +499,42 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(self.read_array(path)?))
     }
 
+    #[inline]
     pub fn read_i64(&mut self, path: &(impl fmt::Display + ?Sized)) -> Result<i64, ArchiveError> {
         Ok(i64::from_le_bytes(self.read_array(path)?))
     }
 
+    #[inline]
     pub fn read_f32(&mut self, path: &(impl fmt::Display + ?Sized)) -> Result<f32, ArchiveError> {
         Ok(f32::from_le_bytes(self.read_array(path)?))
     }
 
+    #[inline]
     pub fn read_f64(&mut self, path: &(impl fmt::Display + ?Sized)) -> Result<f64, ArchiveError> {
         Ok(f64::from_le_bytes(self.read_array(path)?))
     }
 
+    #[inline]
     pub fn read_guid(&mut self, path: &(impl fmt::Display + ?Sized)) -> Result<Guid, ArchiveError> {
+        if self.span_end - self.pos >= 16 {
+            let bytes = &self.source[self.pos..self.pos + 16];
+            self.pos += 16;
+            return Ok(Guid {
+                a: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                b: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+                c: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+                d: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            });
+        }
+        self.read_guid_slow(path)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_guid_slow(
+        &mut self,
+        path: &(impl fmt::Display + ?Sized),
+    ) -> Result<Guid, ArchiveError> {
         Ok(Guid {
             a: self.read_u32(&format_args!("{path}.A"))?,
             b: self.read_u32(&format_args!("{path}.B"))?,
@@ -435,6 +543,7 @@ impl<'a> Reader<'a> {
         })
     }
 
+    #[inline]
     pub fn read_io_hash(
         &mut self,
         path: &(impl fmt::Display + ?Sized),
@@ -442,11 +551,33 @@ impl<'a> Reader<'a> {
         Ok(IoHash(self.read_array(path)?))
     }
 
+    #[inline]
     pub fn read_name_ref(
         &mut self,
         path: &(impl fmt::Display + ?Sized),
     ) -> Result<NameRef, ArchiveError> {
-        let index_offset = self.position;
+        if self.span_end - self.pos >= 8 {
+            let bytes = &self.source[self.pos..self.pos + 8];
+            let index = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let number = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            if (index | number) >= 0 {
+                self.pos += 8;
+                return Ok(NameRef {
+                    index: NameIndex(index as u32),
+                    number: number as u32,
+                });
+            }
+        }
+        self.read_name_ref_slow(path)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_name_ref_slow(
+        &mut self,
+        path: &(impl fmt::Display + ?Sized),
+    ) -> Result<NameRef, ArchiveError> {
+        let index_offset = self.tell();
         let index = self.read_i32(&format_args!("{path}.NameIndex"))?;
         if index < 0 {
             return Err(ArchiveError::new(
@@ -457,7 +588,7 @@ impl<'a> Reader<'a> {
             ));
         }
 
-        let number_offset = self.position;
+        let number_offset = self.tell();
         let number = self.read_i32(&format_args!("{path}.Number"))?;
         if number < 0 {
             return Err(ArchiveError::new(
@@ -489,20 +620,16 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads Unreal's signed-length, null-terminated serialized `FString`.
+    #[inline]
     pub fn read_fstring(
         &mut self,
         path: &(impl fmt::Display + ?Sized),
     ) -> Result<String, ArchiveError> {
-        let length_offset = self.position;
+        let length_offset = self.tell();
         let signed_length = self.read_i32(&format_args!("{path}.Length"))?;
         match signed_length {
             0 => Ok(String::new()),
-            1.. => self.read_ansi_string(
-                u32::try_from(signed_length).expect("positive i32 always fits in u32"),
-                length_offset,
-                path,
-                true,
-            ),
+            1.. => self.read_ansi_string(signed_length as u32, length_offset, path, true),
             i32::MIN => Err(ArchiveError::new(
                 ArchiveErrorKind::InvalidCount,
                 length_offset,
@@ -525,16 +652,11 @@ impl<'a> Reader<'a> {
         &mut self,
         path: &(impl fmt::Display + ?Sized),
     ) -> Result<String, ArchiveError> {
-        let length_offset = self.position;
+        let length_offset = self.tell();
         let signed_length = self.read_i32(&format_args!("{path}.Length"))?;
         match signed_length {
             0 => Ok(String::new()),
-            1.. => self.read_ansi_string(
-                u32::try_from(signed_length).expect("positive i32 always fits in u32"),
-                length_offset,
-                path,
-                false,
-            ),
+            1.. => self.read_ansi_string(signed_length as u32, length_offset, path, false),
             i32::MIN => Err(ArchiveError::new(
                 ArchiveErrorKind::InvalidCount,
                 length_offset,
@@ -552,7 +674,7 @@ impl<'a> Reader<'a> {
         minimum_element_size: usize,
         mut read_element: impl FnMut(&mut Self, usize) -> Result<T, ArchiveError>,
     ) -> Result<Vec<T>, ArchiveError> {
-        let count_offset = self.position;
+        let count_offset = self.tell();
         let count = self.read_count(&format_args!("{path}.Count"))?;
         let capacity = self.checked_vec_capacity_at::<T>(
             count,
@@ -574,7 +696,7 @@ impl<'a> Reader<'a> {
         minimum_element_size: usize,
         path: &(impl fmt::Display + ?Sized),
     ) -> Result<usize, ArchiveError> {
-        self.checked_vec_capacity_at::<T>(count, minimum_element_size, self.position, path)
+        self.checked_vec_capacity_at::<T>(count, minimum_element_size, self.tell(), path)
     }
 
     fn checked_vec_capacity_at<T>(
@@ -609,7 +731,7 @@ impl<'a> Reader<'a> {
         &mut self,
         path: &(impl fmt::Display + ?Sized),
     ) -> Result<usize, ArchiveError> {
-        let offset = self.position;
+        let offset = self.tell();
         let count = self.read_i32(path)?;
         if count < 0 {
             return Err(ArchiveError::new(
@@ -720,9 +842,22 @@ impl<'a> Reader<'a> {
         let code_units = self.validate_string_length(code_units, 1, length_offset, path)?;
         let bytes = self.read_bytes(code_units, &format_args!("{path}.Data"))?;
 
-        // Unreal's serialized ANSI form is an 8-bit code-unit string. This
-        // one-to-one mapping is lossless for byte values and avoids assuming UTF-8.
-        let to_string = |content: &[u8]| content.iter().map(|byte| char::from(*byte)).collect();
+        // Unreal's serialized ANSI form is an 8-bit code-unit string. ASCII bytes
+        // are identical in UTF-8 so we can copy them directly; non-ASCII falls back
+        // to lossless Latin-1 code-point expansion without assuming UTF-8.
+        let to_string = |content: &[u8]| -> String {
+            if content.is_ascii() {
+                std::str::from_utf8(content)
+                    .expect("ASCII bytes are valid UTF-8")
+                    .to_owned()
+            } else {
+                let mut out = String::with_capacity(content.len());
+                for &byte in content {
+                    out.push(char::from(byte));
+                }
+                out
+            }
+        };
 
         if !require_terminator {
             let end = bytes
@@ -735,7 +870,7 @@ impl<'a> Reader<'a> {
         let Some((&terminator, content)) = bytes.split_last() else {
             return Err(ArchiveError::new(
                 ArchiveErrorKind::MissingNullTerminator,
-                self.position,
+                self.tell(),
                 path,
                 "non-empty ANSI FString has no payload",
             ));
@@ -743,7 +878,7 @@ impl<'a> Reader<'a> {
         if terminator != 0 {
             return Err(ArchiveError::new(
                 ArchiveErrorKind::MissingNullTerminator,
-                self.position - 1,
+                self.tell() - 1,
                 path,
                 "ANSI FString does not end in a null byte",
             ));
@@ -759,46 +894,57 @@ impl<'a> Reader<'a> {
         require_terminator: bool,
     ) -> Result<String, ArchiveError> {
         let capacity = self.validate_string_length(code_units, 2, length_offset, path)?;
-        let mut units = Vec::with_capacity(capacity);
-        for index in 0..capacity {
-            units.push(self.read_u16(&format_args!("{path}.Data[{index}]"))?);
-        }
-        let decode = |content: &[u16]| {
-            String::from_utf16(content).map_err(|error| {
-                ArchiveError::new(
-                    ArchiveErrorKind::InvalidString,
-                    length_offset,
-                    path,
-                    format!("wide FString is invalid UTF-16: {error}"),
-                )
-            })
+        let raw = self.read_bytes(capacity * 2, &format_args!("{path}.Data"))?;
+        let decode = |content_bytes: &[u8]| -> Result<String, ArchiveError> {
+            let mut out = String::with_capacity(content_bytes.len() / 2);
+            for decoded in char::decode_utf16(
+                content_bytes
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+            ) {
+                let ch = decoded.map_err(|error| {
+                    ArchiveError::new(
+                        ArchiveErrorKind::InvalidString,
+                        length_offset,
+                        path,
+                        format!("wide FString is invalid UTF-16: {error}"),
+                    )
+                })?;
+                out.push(ch);
+            }
+            Ok(out)
         };
 
         if !require_terminator {
-            let end = units
-                .iter()
-                .rposition(|&unit| unit != 0)
-                .map_or(0, |i| i + 1);
-            return decode(&units[..end]);
+            let mut end_units = capacity;
+            while end_units > 0 {
+                let offset = (end_units - 1) * 2;
+                if raw[offset] != 0 || raw[offset + 1] != 0 {
+                    break;
+                }
+                end_units -= 1;
+            }
+            return decode(&raw[..end_units * 2]);
         }
 
-        let Some((&terminator, content)) = units.split_last() else {
+        if capacity == 0 {
             return Err(ArchiveError::new(
                 ArchiveErrorKind::MissingNullTerminator,
-                self.position,
+                self.tell(),
                 path,
                 "non-empty wide FString has no payload",
             ));
-        };
-        if terminator != 0 {
+        }
+        let last = (capacity - 1) * 2;
+        if raw[last] != 0 || raw[last + 1] != 0 {
             return Err(ArchiveError::new(
                 ArchiveErrorKind::MissingNullTerminator,
-                self.position - 2,
+                self.tell() - 2,
                 path,
                 "wide FString does not end in a null code unit",
             ));
         }
-        decode(content)
+        decode(&raw[..last])
     }
 
     fn validate_string_length(
@@ -842,7 +988,8 @@ impl<'a> Reader<'a> {
         Ok(code_units)
     }
 
-    fn read_array<const N: usize>(
+    #[inline]
+    pub(crate) fn read_array<const N: usize>(
         &mut self,
         path: &(impl fmt::Display + ?Sized),
     ) -> Result<[u8; N], ArchiveError> {

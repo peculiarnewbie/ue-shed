@@ -4,7 +4,7 @@ import { searchTextCorpus } from "./search.js";
 import type { SavedAssetInspection } from "@ue-shed/unreal-assets";
 
 const inspection: SavedAssetInspection = {
-	schema_version: 7,
+	schema_version: 8,
 	status: "ok",
 	path: "Content/Text.uasset",
 	package: {
@@ -12,13 +12,17 @@ const inspection: SavedAssetInspection = {
 		version: { legacy_file: -9, legacy_ue3: 0, ue4: 522, ue5: 1018, licensee: 0 },
 		package_flags: 0,
 		summary_size: 1,
-		total_header_size: 1
+		total_header_size: 1,
+		names: { count: 0, offset: 0 },
+		imports: { count: 0, offset: 0 },
+		exports: { count: 0, offset: 0 }
 	},
 	assets: [
 		{
 			kind: "DataTable",
 			object_path: "/Game/Text.DT_Text",
 			row_struct: "/Script/Test.TextRow",
+			parent_tables: [],
 			row_count: 2,
 			rows: [
 				{
@@ -79,6 +83,7 @@ describe("game text corpus", () => {
 					kind: "DataTable",
 					object_path: "/Game/Text.DT_Text",
 					row_struct: "/Script/Test.TextRow",
+					parent_tables: [],
 					row_count: 2,
 					rows: ["One", "Two"].map((name) => ({
 						name,

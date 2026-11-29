@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::archive::{ArchiveError, ArchiveErrorKind, Guid, NameRef, Reader, Span};
+use crate::archive::{ArchiveError, ArchiveErrorKind, ErrorPath, Guid, NameRef, Reader, Span};
 use crate::package::PackageIndex;
 use crate::version::VersionContext;
 
@@ -107,7 +107,7 @@ pub enum PropertyValue {
     Name(NameRef),
     Enum(NameRef),
     String(String),
-    Text(TextValue),
+    Text(Box<TextValue>),
     Vector(VectorValue),
     IntPoint(IntPointValue),
     DataTableRowHandle(DataTableRowHandleValue),
@@ -117,7 +117,7 @@ pub enum PropertyValue {
     Array(Vec<PropertyValue>),
     Set(Vec<PropertyValue>),
     Map(Vec<MapEntry>),
-    Struct(PropertyStream),
+    Struct(Box<PropertyStream>),
     Raw { reason: RawReason },
 }
 
@@ -269,16 +269,46 @@ pub fn read_uobject_tagged_property_stream(
     names: &[String],
     path: &str,
 ) -> Result<PropertyStream, PropertyError> {
+    let root = ErrorPath::Root(path);
+    read_uobject_tagged_property_stream_with_decoder(
+        reader,
+        versions,
+        names,
+        &root,
+        |_, _, _, _| {
+            Ok(PropertyValue::Raw {
+                reason: RawReason::UnsupportedType,
+            })
+        },
+    )
+}
+
+pub(crate) fn read_uobject_tagged_property_stream_with_decoder<'a, F>(
+    reader: &mut Reader<'a>,
+    versions: &VersionContext,
+    names: &[String],
+    path: &ErrorPath<'_>,
+    decode_payload: F,
+) -> Result<PropertyStream, PropertyError>
+where
+    F: FnMut(
+        NameRef,
+        &PropertyTypeName,
+        PropertyTagFlags,
+        &mut Reader<'a>,
+    ) -> Result<PropertyValue, PropertyError>,
+{
     let class_extensions = versions
         .is_at_least_ue5(UE5_PROPERTY_TAG_EXTENSION_AND_OVERRIDABLE_SERIALIZATION)
         .then(|| {
             read_class_serialization_control_extensions(
                 reader,
-                &format!("{path}.SerializationControlExtensions"),
+                &path.field("SerializationControlExtensions"),
             )
         })
         .transpose()?;
-    let mut stream = read_tagged_property_stream(reader, versions, names, path)?;
+    let mut stream =
+        read_tagged_property_stream_with_decoder(reader, versions, names, path, 0, decode_payload)?;
     stream.class_extensions = class_extensions;
     Ok(stream)
 }
@@ -299,21 +329,57 @@ pub fn read_tagged_property_stream(
     names: &[String],
     path: &str,
 ) -> Result<PropertyStream, PropertyError> {
+    let root = ErrorPath::Root(path);
+    read_tagged_property_stream_with_decoder(reader, versions, names, &root, 0, |_, _, _, _| {
+        Ok(PropertyValue::Raw {
+            reason: RawReason::UnsupportedType,
+        })
+    })
+}
+
+pub(crate) fn read_tagged_property_stream_with_decoder<'a, F>(
+    reader: &mut Reader<'a>,
+    versions: &VersionContext,
+    names: &[String],
+    path: &ErrorPath<'_>,
+    capacity_hint: usize,
+    mut decode_payload: F,
+) -> Result<PropertyStream, PropertyError>
+where
+    F: FnMut(
+        NameRef,
+        &PropertyTypeName,
+        PropertyTagFlags,
+        &mut Reader<'a>,
+    ) -> Result<PropertyValue, PropertyError>,
+{
     if !versions.is_at_least_ue5(UE5_PROPERTY_TAG_COMPLETE_TYPE_NAME) {
         return Err(PropertyError::new(
             PropertyErrorKind::UnsupportedVersion,
             Some(reader.tell()),
-            path,
+            path.to_string(),
             "property tags before complete type names are not supported",
         ));
     }
 
-    let mut records = Vec::new();
+    let tag_path = path.field("Tag");
+    let tag_name_path = tag_path.field("Name");
+    let tag_type_path = tag_path.field("Type");
+    let tag_size_path = tag_path.field("Size");
+    let tag_flags_path = tag_path.field("Flags");
+    let tag_array_index_path = tag_path.field("ArrayIndex");
+    let tag_guid_path = tag_path.field("PropertyGuid");
+    let tag_extensions_path = tag_path.field("PropertyExtensions");
+    let tag_payload_path = tag_path.field("Payload");
+
+    let mut records = Vec::with_capacity(capacity_hint);
     loop {
         let tag_start = reader.tell();
-        let name = reader.read_name_ref(&format_args!("{path}.Tag.Name"))?;
-        validate_name_ref(names, name, &format!("{path}.Tag.Name"))?;
-        if resolve_name_ref(names, name)? == "None" {
+        let name = reader.read_name_ref(&tag_name_path)?;
+        let Some(base) = names.get(name.index().get() as usize) else {
+            return Err(invalid_name_ref_error(name, &tag_name_path));
+        };
+        if name.number() == 0 && base == "None" {
             return Ok(PropertyStream {
                 class_extensions: None,
                 records,
@@ -321,40 +387,41 @@ pub fn read_tagged_property_stream(
             });
         }
 
-        let type_name = read_property_type_name(reader, names, &format!("{path}.Tag.Type"))?;
+        let type_name = read_property_type_name(reader, names, &tag_type_path)?;
         let size_offset = reader.tell();
-        let size = reader.read_i32(&format_args!("{path}.Tag.Size"))?;
+        let size = reader.read_i32(&tag_size_path)?;
         if size < 0 {
             return Err(PropertyError::new(
                 PropertyErrorKind::MalformedData,
                 Some(size_offset),
-                format!("{path}.Tag.Size"),
+                tag_size_path.to_string(),
                 format!("property payload size must be non-negative, got {size}"),
             ));
         }
-        let payload_size = u64::try_from(size).expect("size was checked as non-negative");
-        let flags = PropertyTagFlags(reader.read_u8(&format_args!("{path}.Tag.Flags"))?);
+        let payload_size = size as u64;
+        let flags = PropertyTagFlags(reader.read_u8(&tag_flags_path)?);
         let array_index = if flags.contains(TAG_FLAG_HAS_ARRAY_INDEX) {
-            reader.read_i32(&format_args!("{path}.Tag.ArrayIndex"))?
+            reader.read_i32(&tag_array_index_path)?
         } else {
             0
         };
         let property_guid = flags
             .contains(TAG_FLAG_HAS_PROPERTY_GUID)
-            .then(|| reader.read_guid(&format_args!("{path}.Tag.PropertyGuid")))
+            .then(|| reader.read_guid(&tag_guid_path))
             .transpose()?;
         let extensions = if flags.contains(TAG_FLAG_HAS_PROPERTY_EXTENSIONS) {
             Some(read_property_extensions(
                 reader,
                 versions,
-                &format!("{path}.Tag.PropertyExtensions"),
+                &tag_extensions_path,
             )?)
         } else {
             None
         };
 
-        let payload = Span::new(reader.tell(), payload_size)?;
-        reader.skip(payload_size, &format_args!("{path}.Tag.Payload"))?;
+        let mut payload_reader = reader.take_bounded(payload_size, &tag_payload_path)?;
+        let payload = payload_reader.span();
+        let value = decode_payload(name, &type_name, flags, &mut payload_reader)?;
         records.push(PropertyRecord {
             name,
             type_name,
@@ -363,16 +430,14 @@ pub fn read_tagged_property_stream(
             property_guid,
             extensions,
             payload,
-            value: PropertyValue::Raw {
-                reason: RawReason::UnsupportedType,
-            },
+            value,
         });
     }
 }
 
 fn read_class_serialization_control_extensions(
     reader: &mut Reader<'_>,
-    path: &str,
+    path: &ErrorPath<'_>,
 ) -> Result<ClassSerializationControlExtensions, PropertyError> {
     let extension_offset = reader.tell();
     let raw_flags = reader.read_u8(path)?;
@@ -380,13 +445,13 @@ fn read_class_serialization_control_extensions(
         return Err(PropertyError::new(
             PropertyErrorKind::UnsupportedCapability,
             Some(extension_offset),
-            path,
+            path.to_string(),
             "future class serialization-control extension groups are not supported",
         ));
     }
     let overridable_operation = (raw_flags & CLASS_EXTENSION_OVERRIDABLE_SERIALIZATION_INFORMATION
         != 0)
-        .then(|| reader.read_u8(&format!("{path}.OverridableOperation")))
+        .then(|| reader.read_u8(&path.field("OverridableOperation")))
         .transpose()?;
     Ok(ClassSerializationControlExtensions {
         raw_flags,
@@ -394,10 +459,11 @@ fn read_class_serialization_control_extensions(
     })
 }
 
+#[inline]
 fn read_property_type_name(
     reader: &mut Reader<'_>,
     names: &[String],
-    path: &str,
+    path: &ErrorPath<'_>,
 ) -> Result<PropertyTypeName, PropertyError> {
     read_property_type_name_at_depth(reader, names, path, 0)
 }
@@ -405,41 +471,50 @@ fn read_property_type_name(
 fn read_property_type_name_at_depth(
     reader: &mut Reader<'_>,
     names: &[String],
-    path: &str,
+    path: &ErrorPath<'_>,
     depth: usize,
 ) -> Result<PropertyTypeName, PropertyError> {
     if depth >= MAX_PROPERTY_TYPE_DEPTH {
         return Err(PropertyError::new(
             PropertyErrorKind::MalformedData,
             Some(reader.tell()),
-            path,
+            path.to_string(),
             format!("property type-name nesting exceeds depth limit {MAX_PROPERTY_TYPE_DEPTH}"),
         ));
     }
-    let name = reader.read_name_ref(&format!("{path}.Name"))?;
-    validate_name_ref(names, name, &format!("{path}.Name"))?;
+    let name_path = path.field("Name");
+    let name = reader.read_name_ref(&name_path)?;
+    if (name.index().get() as usize) >= names.len() {
+        return Err(invalid_name_ref_error(name, &name_path));
+    }
+    let inner_count_path = path.field("InnerCount");
     let inner_count_offset = reader.tell();
-    let inner_count = reader.read_i32(&format!("{path}.InnerCount"))?;
+    let inner_count = reader.read_i32(&inner_count_path)?;
+    if inner_count == 0 {
+        return Ok(PropertyTypeName {
+            name,
+            parameters: Vec::new(),
+        });
+    }
     if inner_count < 0 {
         return Err(PropertyError::new(
             PropertyErrorKind::MalformedData,
             Some(inner_count_offset),
-            format!("{path}.InnerCount"),
+            inner_count_path.to_string(),
             format!("type-name inner count must be non-negative, got {inner_count}"),
         ));
     }
-    let inner_count = usize::try_from(inner_count).expect("non-negative i32 fits in usize");
-    let capacity = reader.checked_vec_capacity::<PropertyTypeName>(
-        inner_count,
-        12,
-        &format!("{path}.InnerCount"),
-    )?;
+    let inner_count = inner_count as usize;
+    let capacity =
+        reader.checked_vec_capacity::<PropertyTypeName>(inner_count, 12, &inner_count_path)?;
     let mut parameters = Vec::with_capacity(capacity);
+    let params_path = path.field("Parameters");
     for index in 0..inner_count {
+        let param_path = params_path.index(index);
         parameters.push(read_property_type_name_at_depth(
             reader,
             names,
-            &format!("{path}.Parameters[{index}]"),
+            &param_path,
             depth + 1,
         )?);
     }
@@ -449,13 +524,13 @@ fn read_property_type_name_at_depth(
 fn read_property_extensions(
     reader: &mut Reader<'_>,
     versions: &VersionContext,
-    path: &str,
+    path: &ErrorPath<'_>,
 ) -> Result<PropertyTagExtensions, PropertyError> {
     if !versions.is_at_least_ue5(UE5_PROPERTY_TAG_EXTENSION_AND_OVERRIDABLE_SERIALIZATION) {
         return Err(PropertyError::new(
             PropertyErrorKind::MalformedData,
             Some(reader.tell()),
-            path,
+            path.to_string(),
             "property tag has extension flag before extension serialization is supported",
         ));
     }
@@ -465,17 +540,17 @@ fn read_property_extensions(
         return Err(PropertyError::new(
             PropertyErrorKind::UnsupportedCapability,
             Some(extension_offset),
-            path,
+            path.to_string(),
             "future property-tag extension groups are not supported",
         ));
     }
     let (override_operation, experimental_overridable_logic) =
         if raw_flags & PROPERTY_EXTENSION_OVERRIDABLE_INFORMATION != 0 {
             (
-                Some(reader.read_u8(&format!("{path}.OverriddenPropertyOperation"))?),
+                Some(reader.read_u8(&path.field("OverriddenPropertyOperation"))?),
                 Some(read_archive_bool(
                     reader,
-                    &format!("{path}.ExperimentalOverridableLogic"),
+                    &path.field("ExperimentalOverridableLogic"),
                 )?),
             )
         } else {
@@ -488,7 +563,10 @@ fn read_property_extensions(
     })
 }
 
-fn read_archive_bool(reader: &mut Reader<'_>, path: &str) -> Result<bool, PropertyError> {
+fn read_archive_bool(
+    reader: &mut Reader<'_>,
+    path: &(impl fmt::Display + ?Sized),
+) -> Result<bool, PropertyError> {
     let offset = reader.tell();
     match reader.read_u32(path)? {
         0 => Ok(false),
@@ -496,36 +574,21 @@ fn read_archive_bool(reader: &mut Reader<'_>, path: &str) -> Result<bool, Proper
         value => Err(PropertyError::new(
             PropertyErrorKind::MalformedData,
             Some(offset),
-            path,
+            path.to_string(),
             format!("serialized bool must be 0 or 1, got {value}"),
         )),
     }
 }
 
-fn validate_name_ref(names: &[String], name: NameRef, path: &str) -> Result<(), PropertyError> {
-    if usize::try_from(name.index().get())
-        .ok()
-        .is_some_and(|index| index < names.len())
-    {
-        Ok(())
-    } else {
-        Err(PropertyError::new(
-            PropertyErrorKind::MalformedData,
-            None,
-            path,
-            format!("name index {} is outside name map", name.index().get()),
-        ))
-    }
-}
-
-fn resolve_name_ref(names: &[String], name: NameRef) -> Result<String, PropertyError> {
-    validate_name_ref(names, name, "NameRef")?;
-    let base = &names[usize::try_from(name.index().get()).expect("u32 fits in usize")];
-    if name.number() == 0 {
-        Ok(base.clone())
-    } else {
-        Ok(format!("{}_{}", base, name.number() - 1))
-    }
+#[cold]
+#[inline(never)]
+fn invalid_name_ref_error(name: NameRef, path: &(impl fmt::Display + ?Sized)) -> PropertyError {
+    PropertyError::new(
+        PropertyErrorKind::MalformedData,
+        None,
+        path.to_string(),
+        format!("name index {} is outside name map", name.index().get()),
+    )
 }
 
 #[cfg(test)]
@@ -835,6 +898,6 @@ mod tests {
         reader: &mut Reader<'_>,
         names: &[String],
     ) -> Result<PropertyTypeName, PropertyError> {
-        read_property_type_name(reader, names, "Test.Type")
+        read_property_type_name(reader, names, &ErrorPath::Root("Test.Type"))
     }
 }

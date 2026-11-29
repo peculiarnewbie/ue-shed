@@ -3,8 +3,8 @@
 The native saved-package parser for UE Shed. It provides the `uasset` Rust library and CLI used by
 `@ue-shed/unreal-assets` for editor-free `inspect` and `authoring` operations.
 
-The parser remains behind a versioned JSON process boundary. TypeScript packages consume that
-contract rather than Rust implementation details, and the crate has no Workbench dependency.
+The [inspection wire contract](../../packages/protocol/contracts/uasset-inspection/README.md)
+defines the versioned JSON used by the Rust CLI and TypeScript reader.
 
 This code was extracted from the pre-publication `ue-parser` development repository after UAsset
 and UTrace grew into separate products. UTrace parsing, dashboards, WASM, and browser code are

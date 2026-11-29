@@ -2,8 +2,25 @@ import { execFile, spawn } from "node:child_process";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { decodeAuthoringTableSnapshot, type AuthoringTableSnapshot } from "@ue-shed/protocol";
-import { Config, Context, Duration, Effect, Layer, Option, Schema, Tuple } from "effect";
+import { recordUassetOperation } from "@ue-shed/observability";
+import {
+	decodeAuthoringTableSnapshot,
+	decodeSavedAssetInspection,
+	decodeSavedAssetInspectionError,
+	SavedAssetDecodeError,
+	SavedAssetInspectionError,
+	type AuthoringTableSnapshot,
+	type SavedAssetInspection
+} from "@ue-shed/protocol";
+import { Config, Context, Duration, Effect, Exit, Layer, Option, Schema } from "effect";
+
+export {
+	decodeSavedAssetInspection,
+	SavedAssetDecodeError,
+	SavedAssetInspection,
+	SavedProperty,
+	SavedPropertyValue
+} from "@ue-shed/protocol";
 
 const execFileAsync = promisify(execFile);
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
@@ -18,7 +35,8 @@ export class AssetReaderError extends Schema.TaggedErrorClass<AssetReaderError>(
 		message: Schema.String,
 		retrySafe: Schema.Boolean,
 		path: Schema.optional(Schema.String),
-		exitCode: Schema.optional(Schema.Number)
+		exitCode: Schema.optional(Schema.Number),
+		inspectionError: Schema.optionalKey(SavedAssetInspectionError)
 	}
 ) {}
 
@@ -66,189 +84,6 @@ interface ProcessFailure {
 	readonly stderr?: string;
 	readonly message?: string;
 }
-
-export type SavedPropertyValue =
-	| { readonly value_kind: "bool"; readonly value: boolean }
-	| { readonly value_kind: "int" | "uint"; readonly value: number }
-	| { readonly value_kind: "float" | "double"; readonly value: number }
-	| {
-			readonly value_kind: "name" | "enum" | "string" | "guid" | "soft_object_path";
-			readonly value: string;
-	  }
-	| {
-			readonly value_kind: "text";
-			readonly value: string;
-			readonly history: "none";
-	  }
-	| {
-			readonly value_kind: "text";
-			readonly value: string;
-			readonly history: "base";
-			readonly namespace: string;
-			readonly key: string;
-	  }
-	| { readonly value_kind: "object_ref"; readonly value: string | null }
-	| {
-			readonly value_kind: "data_table_row_handle";
-			readonly table_object_path: string | null;
-			readonly row_name: string;
-	  }
-	| { readonly value_kind: "vector"; readonly x: number; readonly y: number; readonly z: number }
-	| { readonly value_kind: "int_point"; readonly x: number; readonly y: number }
-	| { readonly value_kind: "array" | "set"; readonly values: readonly SavedPropertyValue[] }
-	| {
-			readonly value_kind: "map";
-			readonly entries: readonly {
-				readonly key: SavedPropertyValue;
-				readonly value: SavedPropertyValue;
-			}[];
-	  }
-	| { readonly value_kind: "struct"; readonly properties: readonly SavedProperty[] }
-	| { readonly value_kind: "raw"; readonly reason: string; readonly size: number };
-
-export type SavedProperty = SavedPropertyValue & {
-	readonly name: string;
-	readonly type: string;
-};
-
-const SavedPropertyValue: Schema.Codec<SavedPropertyValue> = Schema.suspend(
-	() => SavedPropertyValueUnion
-).annotate({ identifier: "SavedPropertyValue" });
-
-const SavedProperty: Schema.Codec<SavedProperty> = Schema.suspend(() =>
-	SavedPropertyValueUnion.mapMembers(
-		Tuple.map(Schema.fieldsAssign({ name: Schema.String, type: Schema.String }))
-	)
-).annotate({ identifier: "SavedProperty" });
-
-const stringKinds = ["name", "enum", "string", "guid", "soft_object_path"] as const;
-
-const SavedPropertyValueUnion = Schema.Union([
-	Schema.Struct({ value_kind: Schema.Literal("bool"), value: Schema.Boolean }),
-	Schema.Struct({ value_kind: Schema.Literals(["int", "uint"]), value: Schema.Number }),
-	Schema.Struct({ value_kind: Schema.Literals(["float", "double"]), value: Schema.Number }),
-	Schema.Struct({ value_kind: Schema.Literals(stringKinds), value: Schema.String }),
-	Schema.Struct({
-		value_kind: Schema.Literal("text"),
-		value: Schema.String,
-		history: Schema.Literal("none")
-	}),
-	Schema.Struct({
-		value_kind: Schema.Literal("text"),
-		value: Schema.String,
-		history: Schema.Literal("base"),
-		namespace: Schema.String,
-		key: Schema.String
-	}),
-	Schema.Struct({
-		value_kind: Schema.Literal("object_ref"),
-		value: Schema.NullOr(Schema.String)
-	}),
-	Schema.Struct({
-		row_name: Schema.String,
-		table_object_path: Schema.NullOr(Schema.String),
-		value_kind: Schema.Literal("data_table_row_handle")
-	}),
-	Schema.Struct({
-		value_kind: Schema.Literal("vector"),
-		x: Schema.Number,
-		y: Schema.Number,
-		z: Schema.Number
-	}),
-	Schema.Struct({
-		value_kind: Schema.Literal("int_point"),
-		x: Schema.Number,
-		y: Schema.Number
-	}),
-	Schema.Struct({
-		value_kind: Schema.Literals(["array", "set"]),
-		values: Schema.Array(SavedPropertyValue)
-	}),
-	Schema.Struct({
-		value_kind: Schema.Literal("map"),
-		entries: Schema.Array(Schema.Struct({ key: SavedPropertyValue, value: SavedPropertyValue }))
-	}),
-	Schema.Struct({
-		value_kind: Schema.Literal("struct"),
-		properties: Schema.Array(SavedProperty)
-	}),
-	Schema.Struct({
-		value_kind: Schema.Literal("raw"),
-		reason: Schema.String,
-		size: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
-	})
-]);
-
-export const SavedAssetDecodeError = Schema.Struct({
-	object_path: Schema.String,
-	class_path: Schema.optional(Schema.String),
-	kind: Schema.Literals([
-		"malformed_data",
-		"resource_limit",
-		"unsupported_format",
-		"unsupported_version",
-		"unsupported_capability"
-	]),
-	message: Schema.String
-});
-export type SavedAssetDecodeError = Schema.Schema.Type<typeof SavedAssetDecodeError>;
-
-export const SavedAssetInspection = Schema.Struct({
-	schema_version: Schema.Literal(7),
-	status: Schema.Literals(["ok", "partial"]),
-	path: Schema.String,
-	package: Schema.Struct({
-		name: Schema.String,
-		version: Schema.Struct({
-			legacy_file: Schema.Number,
-			legacy_ue3: Schema.Number,
-			ue4: Schema.Number,
-			ue5: Schema.Number,
-			licensee: Schema.Number
-		}),
-		package_flags: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-		summary_size: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-		total_header_size: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
-	}),
-	assets: Schema.Array(
-		Schema.Union([
-			Schema.Struct({
-				kind: Schema.Literal("StringTable"),
-				object_path: Schema.String,
-				string_table_namespace: Schema.String,
-				string_table_entries: Schema.Array(
-					Schema.Struct({ key: Schema.String, source: Schema.String })
-				)
-			}),
-			Schema.Struct({
-				kind: Schema.Literal("UObject"),
-				object_path: Schema.String,
-				class_path: Schema.String,
-				properties: Schema.Array(SavedProperty),
-				tail_bytes: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)))
-			}),
-			Schema.Struct({
-				kind: Schema.Literals(["DataTable", "CompositeDataTable"]),
-				object_path: Schema.String,
-				row_struct: Schema.String,
-				parent_tables: Schema.optional(Schema.Array(Schema.String)),
-				row_count: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-				rows: Schema.Array(
-					Schema.Struct({
-						name: Schema.String,
-						properties: Schema.Array(SavedProperty)
-					})
-				)
-			})
-		])
-	),
-	decode_errors: Schema.Array(SavedAssetDecodeError).pipe(
-		Schema.withDecodingDefaultKey(Effect.succeed([]))
-	)
-}).annotate({ identifier: "SavedAssetInspection" });
-export type SavedAssetInspection = Schema.Schema.Type<typeof SavedAssetInspection>;
-
-const decodeInspection = Schema.decodeUnknownEffect(SavedAssetInspection);
 
 export const SavedAssetCatalogInspection = Schema.Struct({
 	assets: Schema.Array(
@@ -346,18 +181,120 @@ export function savedTableDescriptorsFromInspection(
 	});
 }
 
-export function decodeSavedAssetInspection(input: unknown) {
-	return decodeInspection(input);
+interface ResolvedAssetReaderConfiguration extends AssetReaderConfiguration {
+	readonly source: "configured" | "path";
+}
+
+interface UassetTraceEvent {
+	readonly event: "uasset_trace";
+	readonly operation: string;
+	readonly readMs: number;
+	readonly parseHeaderMs: number;
+	readonly decodeExportsMs: number;
+	readonly serializeMs: number;
+	readonly inputBytes: number;
+	readonly outputBytes: number;
+	readonly exportCount: number;
+	readonly rowCount: number;
+}
+
+interface UassetCatalogTraceEvent {
+	readonly event: "uasset_catalog_trace";
+	readonly operation: string;
+	readonly enumerateMs: number;
+	readonly scanMs: number;
+	readonly writeCacheMs: number;
+	readonly serializeMs: number;
+	readonly scannedAssets: number;
+	readonly cacheHits: number;
+	readonly tablesFound: number;
+	readonly outputBytes: number;
+}
+
+interface ReaderProcessOutput {
+	readonly exitCode: number;
+	readonly payloadBytes: number;
+	readonly stdout: string;
+	readonly trace?: UassetTraceEvent;
+}
+
+interface CatalogProcessOutput {
+	readonly payloadBytes: number;
+	readonly stdout: string;
+	readonly trace?: UassetCatalogTraceEvent;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value);
+}
+
+function parseTraceLine(line: string): UassetTraceEvent | undefined {
+	const trimmed = line.trim();
+	if (!trimmed.startsWith("{") || !trimmed.includes('"uasset_trace"')) return undefined;
+	try {
+		const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+		if (
+			parsed.event === "uasset_trace" &&
+			typeof parsed.operation === "string" &&
+			isFiniteNumber(parsed.readMs) &&
+			isFiniteNumber(parsed.parseHeaderMs) &&
+			isFiniteNumber(parsed.decodeExportsMs) &&
+			isFiniteNumber(parsed.serializeMs) &&
+			isFiniteNumber(parsed.inputBytes) &&
+			isFiniteNumber(parsed.outputBytes) &&
+			isFiniteNumber(parsed.exportCount) &&
+			isFiniteNumber(parsed.rowCount)
+		) {
+			return parsed as unknown as UassetTraceEvent;
+		}
+	} catch {
+		// Ignore non-JSON stderr diagnostics.
+	}
+	return undefined;
+}
+
+function parseTraceFromStderr(stderr: string | undefined): UassetTraceEvent | undefined {
+	if (!stderr) return undefined;
+	for (const line of stderr.split(/\r?\n/)) {
+		const parsed = parseTraceLine(line);
+		if (parsed !== undefined) return parsed;
+	}
+	return undefined;
+}
+
+function parseCatalogTraceLine(line: string): UassetCatalogTraceEvent | undefined {
+	const trimmed = line.trim();
+	if (!trimmed.startsWith("{") || !trimmed.includes('"uasset_catalog_trace"')) return undefined;
+	try {
+		const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+		if (
+			parsed.event === "uasset_catalog_trace" &&
+			typeof parsed.operation === "string" &&
+			isFiniteNumber(parsed.enumerateMs) &&
+			isFiniteNumber(parsed.scanMs) &&
+			isFiniteNumber(parsed.writeCacheMs) &&
+			isFiniteNumber(parsed.serializeMs) &&
+			isFiniteNumber(parsed.scannedAssets) &&
+			isFiniteNumber(parsed.cacheHits) &&
+			isFiniteNumber(parsed.tablesFound) &&
+			isFiniteNumber(parsed.outputBytes)
+		) {
+			return parsed as unknown as UassetCatalogTraceEvent;
+		}
+	} catch {
+		// Ignore non-JSON stderr diagnostics.
+	}
+	return undefined;
 }
 
 function invokeReader(
 	configuration: AssetReaderConfiguration,
 	assetPath: string,
 	operation: "authoring" | "inspect"
-): Effect.Effect<string, AssetReaderError> {
-	const args = [operation, assetPath, "--format", "json"];
+): Effect.Effect<ReaderProcessOutput, AssetReaderError> {
+	const args = [operation, assetPath, "--format", "json", "--trace-stderr"];
 	return Effect.tryPromise({
-		try: async (signal) => {
+		try: async (signal): Promise<ReaderProcessOutput> => {
 			try {
 				const result = await execFileAsync(configuration.executable, args, {
 					encoding: "utf8",
@@ -366,35 +303,104 @@ function invokeReader(
 					timeout: configuration.timeoutMs,
 					windowsHide: true
 				});
-				return result.stdout;
+				const trace = parseTraceFromStderr(result.stderr);
+				return {
+					exitCode: 0,
+					payloadBytes: trace?.outputBytes ?? Buffer.byteLength(result.stdout, "utf8"),
+					stdout: result.stdout,
+					...(trace !== undefined ? { trace } : {})
+				};
 			} catch (cause) {
 				const failure = cause as ProcessFailure;
-				if (failure.code === 6 && failure.stdout) return failure.stdout;
+				if (failure.code === 6 && failure.stdout) {
+					const trace = parseTraceFromStderr(failure.stderr);
+					return {
+						exitCode: 6,
+						payloadBytes:
+							trace?.outputBytes ?? Buffer.byteLength(failure.stdout, "utf8"),
+						stdout: failure.stdout,
+						...(trace !== undefined ? { trace } : {})
+					};
+				}
 				throw cause;
 			}
 		},
-		catch: (cause) => {
-			const failure = cause as ProcessFailure;
+		catch: (cause) => cause as ProcessFailure
+	}).pipe(
+		Effect.tap((output) =>
+			Effect.annotateCurrentSpan({
+				"uasset.exit_code": output.exitCode,
+				"uasset.stdout_bytes": output.payloadBytes,
+				...(output.trace !== undefined
+					? {
+							"uasset.rust.decode_exports_ms": output.trace.decodeExportsMs,
+							"uasset.rust.export_count": output.trace.exportCount,
+							"uasset.rust.input_bytes": output.trace.inputBytes,
+							"uasset.rust.output_bytes": output.trace.outputBytes,
+							"uasset.rust.parse_header_ms": output.trace.parseHeaderMs,
+							"uasset.rust.read_ms": output.trace.readMs,
+							"uasset.rust.row_count": output.trace.rowCount,
+							"uasset.rust.serialize_ms": output.trace.serializeMs
+						}
+					: {})
+			})
+		),
+		Effect.catch((failure) => {
 			const timedOut = failure.killed === true || failure.code === "ETIMEDOUT";
-			return new AssetReaderError({
-				kind: timedOut ? "timeout" : "process",
+			const stderr = failure.stderr?.trim();
+			const processError = {
 				operation,
 				message: timedOut
 					? `Asset reader timed out after ${configuration.timeoutMs}ms`
-					: failure.stderr?.trim() || failure.message || "Asset reader failed",
+					: stderr || failure.message || "Asset reader failed",
 				path: assetPath,
 				retrySafe: timedOut,
 				...(typeof failure.code === "number" ? { exitCode: failure.code } : {})
-			});
-		}
-	});
+			};
+			if (timedOut || operation !== "inspect" || !stderr?.startsWith("{")) {
+				return Effect.fail(
+					new AssetReaderError({
+						...processError,
+						kind: timedOut ? "timeout" : "process"
+					})
+				);
+			}
+			return decodeOutput({
+				assetPath,
+				operation,
+				output: stderr,
+				payloadBytes: Buffer.byteLength(stderr, "utf8"),
+				decode: decodeSavedAssetInspectionError
+			}).pipe(
+				Effect.flatMap((inspectionError) =>
+					Effect.fail(
+						new AssetReaderError({
+							...processError,
+							kind: "process",
+							message: inspectionError.message,
+							inspectionError
+						})
+					)
+				)
+			);
+		}),
+		Effect.tapError((error) =>
+			Effect.annotateCurrentSpan({
+				"uasset.error_kind": error.kind,
+				...(error.exitCode !== undefined ? { "uasset.exit_code": error.exitCode } : {})
+			})
+		),
+		Effect.withSpan("unreal_assets.process.exec", {
+			attributes: { "uasset.operation": operation }
+		})
+	);
 }
 
 function invokeCatalogReader(
 	configuration: AssetReaderConfiguration,
 	options: SavedTableCatalogOptions,
 	progress: CatalogProgressStore
-): Effect.Effect<string, AssetReaderError> {
+): Effect.Effect<CatalogProcessOutput, AssetReaderError> {
 	const concurrency = Math.max(1, options.concurrency ?? 8);
 	const args = [
 		"catalog",
@@ -402,12 +408,13 @@ function invokeCatalogReader(
 		"--format",
 		"json",
 		"--concurrency",
-		String(concurrency)
+		String(concurrency),
+		"--trace-stderr"
 	];
 	if (options.cachePath !== undefined) args.push("--cache", options.cachePath);
 	return Effect.tryPromise({
 		try: (signal) =>
-			new Promise<string>((resolvePromise, rejectPromise) => {
+			new Promise<CatalogProcessOutput>((resolvePromise, rejectPromise) => {
 				progress.current = { ...idleCatalogProgress(), phase: "enumerating" };
 				const child = spawn(configuration.executable, args, {
 					signal,
@@ -415,8 +422,10 @@ function invokeCatalogReader(
 					windowsHide: true
 				});
 				let stdout = "";
+				let stdoutBytes = 0;
 				let stderr = "";
 				let stderrLine = "";
+				let trace: UassetCatalogTraceEvent | undefined;
 				let settled = false;
 				const rejectOnce = (failure: ProcessFailure) => {
 					if (settled) return;
@@ -426,6 +435,11 @@ function invokeCatalogReader(
 				};
 				const consumeProgressLine = (line: string) => {
 					if (line.trim().length === 0) return;
+					const parsedTrace = parseCatalogTraceLine(line);
+					if (parsedTrace !== undefined) {
+						trace = parsedTrace;
+						return;
+					}
 					try {
 						const input = JSON.parse(line) as unknown;
 						const decoded =
@@ -442,11 +456,13 @@ function invokeCatalogReader(
 				child.stdout.setEncoding("utf8");
 				child.stderr.setEncoding("utf8");
 				child.stdout.on("data", (chunk: string) => {
-					stdout += chunk;
-					if (Buffer.byteLength(stdout, "utf8") > MAX_OUTPUT_BYTES) {
+					stdoutBytes += Buffer.byteLength(chunk, "utf8");
+					if (stdoutBytes > MAX_OUTPUT_BYTES) {
 						child.kill();
 						rejectOnce({ message: "Asset catalog output exceeded 64 MiB" });
+						return;
 					}
+					stdout += chunk;
 				});
 				child.stderr.on("data", (chunk: string) => {
 					stderrLine += chunk;
@@ -461,7 +477,11 @@ function invokeCatalogReader(
 					settled = true;
 					if (code === 0) {
 						progress.current = { ...progress.current, phase: "ready" };
-						resolvePromise(stdout);
+						resolvePromise({
+							payloadBytes: trace?.outputBytes ?? stdoutBytes,
+							stdout,
+							...(trace !== undefined ? { trace } : {})
+						});
 					} else {
 						progress.current = { ...progress.current, phase: "failed" };
 						rejectPromise({
@@ -487,17 +507,46 @@ function invokeCatalogReader(
 				...(typeof failure.code === "number" ? { exitCode: failure.code } : {})
 			});
 		}
-	});
+	}).pipe(
+		Effect.tap((output) =>
+			Effect.annotateCurrentSpan({
+				"uasset.exit_code": 0,
+				"uasset.stdout_bytes": output.payloadBytes,
+				...(output.trace !== undefined
+					? {
+							"uasset.rust.cache_hits": output.trace.cacheHits,
+							"uasset.rust.enumerate_ms": output.trace.enumerateMs,
+							"uasset.rust.output_bytes": output.trace.outputBytes,
+							"uasset.rust.scan_ms": output.trace.scanMs,
+							"uasset.rust.scanned_assets": output.trace.scannedAssets,
+							"uasset.rust.serialize_ms": output.trace.serializeMs,
+							"uasset.rust.tables_found": output.trace.tablesFound,
+							"uasset.rust.write_cache_ms": output.trace.writeCacheMs
+						}
+					: {})
+			})
+		),
+		Effect.tapError((error) =>
+			Effect.annotateCurrentSpan({
+				"uasset.error_kind": error.kind,
+				...(error.exitCode !== undefined ? { "uasset.exit_code": error.exitCode } : {})
+			})
+		),
+		Effect.withSpan("unreal_assets.process.exec", {
+			attributes: { "uasset.concurrency": concurrency, "uasset.operation": "catalog" }
+		})
+	);
 }
 
 function decodeOutput<A>(options: {
 	readonly assetPath: string;
 	readonly operation: "authoring" | "catalog" | "inspect";
-	readonly stdout: string;
+	readonly output: string;
+	readonly payloadBytes: number;
 	readonly decode: (input: unknown) => Effect.Effect<A, unknown>;
 }): Effect.Effect<A, AssetReaderError> {
 	return Effect.try({
-		try: () => JSON.parse(options.stdout) as unknown,
+		try: () => JSON.parse(options.output) as unknown,
 		catch: (cause) =>
 			new AssetReaderError({
 				kind: "contract",
@@ -507,6 +556,12 @@ function decodeOutput<A>(options: {
 				retrySafe: false
 			})
 	}).pipe(
+		Effect.withSpan("unreal_assets.json.parse", {
+			attributes: {
+				"uasset.operation": options.operation,
+				"uasset.stdout_bytes": options.payloadBytes
+			}
+		}),
 		Effect.flatMap((input) =>
 			options.decode(input).pipe(
 				Effect.mapError(
@@ -518,94 +573,245 @@ function decodeOutput<A>(options: {
 							path: options.assetPath,
 							retrySafe: false
 						})
-				)
+				),
+				Effect.withSpan("unreal_assets.schema.decode", {
+					attributes: { "uasset.operation": options.operation }
+				})
 			)
 		)
 	);
 }
 
 function readSavedTableWith(
-	configuration: AssetReaderConfiguration,
+	configuration: ResolvedAssetReaderConfiguration,
 	assetPath: string
 ): Effect.Effect<AuthoringTableSnapshot, AssetReaderError> {
-	return invokeReader(configuration, assetPath, "authoring").pipe(
-		Effect.flatMap((stdout) =>
-			decodeOutput({
-				assetPath,
+	return Effect.gen(function* () {
+		const started = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+		let payloadBytes = 0;
+		const exit = yield* Effect.exit(
+			invokeReader(configuration, assetPath, "authoring").pipe(
+				Effect.flatMap((processOutput) => {
+					payloadBytes = processOutput.payloadBytes;
+					return decodeOutput({
+						assetPath,
+						operation: "authoring",
+						output: processOutput.stdout,
+						payloadBytes: processOutput.payloadBytes,
+						decode: decodeAuthoringTableSnapshot
+					});
+				})
+			)
+		);
+		const finished = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+		const durationMs = Math.max(0, finished - started);
+		if (Exit.isSuccess(exit)) {
+			const snapshot = exit.value;
+			const outcome = snapshot.completeness === "partial" ? "partial" : "ok";
+			yield* Effect.annotateCurrentSpan({
+				"uasset.completeness": snapshot.completeness,
+				"uasset.diagnostic_count": snapshot.diagnostics.length,
+				"uasset.row_count": snapshot.table.rows.length
+			});
+			yield* recordUassetOperation({
+				decodeErrors: snapshot.diagnostics.length,
+				durationMs,
 				operation: "authoring",
-				stdout,
-				decode: decodeAuthoringTableSnapshot
-			})
-		)
+				outcome,
+				payloadBytes
+			});
+			return snapshot;
+		}
+		yield* recordUassetOperation({
+			durationMs,
+			operation: "authoring",
+			outcome: "error",
+			payloadBytes
+		});
+		return yield* exit;
+	}).pipe(
+		Effect.withSpan("unreal_assets.read_table", {
+			attributes: {
+				"uasset.operation": "authoring",
+				"uasset.reader_source": configuration.source
+			}
+		})
 	);
 }
 
 function readSavedAssetWith(
-	configuration: AssetReaderConfiguration,
+	configuration: ResolvedAssetReaderConfiguration,
 	assetPath: string
 ): Effect.Effect<SavedAssetInspection, AssetReaderError> {
-	return invokeReader(configuration, assetPath, "inspect").pipe(
-		Effect.flatMap((stdout) =>
-			decodeOutput({
-				assetPath,
+	return Effect.gen(function* () {
+		const started = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+		let payloadBytes = 0;
+		const exit = yield* Effect.exit(
+			invokeReader(configuration, assetPath, "inspect").pipe(
+				Effect.flatMap((processOutput) => {
+					payloadBytes = processOutput.payloadBytes;
+					return decodeOutput({
+						assetPath,
+						operation: "inspect",
+						output: processOutput.stdout,
+						payloadBytes: processOutput.payloadBytes,
+						decode: decodeSavedAssetInspection
+					});
+				})
+			)
+		);
+		const finished = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+		const durationMs = Math.max(0, finished - started);
+		if (Exit.isSuccess(exit)) {
+			const inspection = exit.value;
+			yield* Effect.annotateCurrentSpan({
+				"uasset.asset_count": inspection.assets.length,
+				"uasset.decode_error_count": inspection.decode_errors.length,
+				"uasset.status": inspection.status
+			});
+			yield* recordUassetOperation({
+				decodeErrors: inspection.decode_errors.length,
+				durationMs,
 				operation: "inspect",
-				stdout,
-				decode: decodeSavedAssetInspection
-			})
-		)
+				outcome: inspection.status,
+				payloadBytes
+			});
+			return inspection;
+		}
+		yield* recordUassetOperation({
+			durationMs,
+			operation: "inspect",
+			outcome: "error",
+			payloadBytes
+		});
+		return yield* exit;
+	}).pipe(
+		Effect.withSpan("unreal_assets.read_asset", {
+			attributes: {
+				"uasset.operation": "inspect",
+				"uasset.reader_source": configuration.source
+			}
+		})
 	);
 }
 
 function discoverSavedAssetsWith(projectRoot: string): Effect.Effect<string[], AssetReaderError> {
 	const contentRoot = join(projectRoot, "Content");
-	return Effect.tryPromise({
-		try: async () => {
-			const found: string[] = [];
-			const visit = async (directory: string): Promise<void> => {
-				const entries = await readdir(directory, { withFileTypes: true });
-				entries.sort((left, right) => left.name.localeCompare(right.name));
-				for (const entry of entries) {
-					const path = join(directory, entry.name);
-					if (entry.isDirectory()) await visit(path);
-					else if (entry.isFile() && entry.name.endsWith(".uasset")) found.push(path);
-				}
-			};
-			await visit(contentRoot);
-			return found;
-		},
-		catch: (cause) =>
-			new AssetReaderError({
-				kind: "discovery",
-				operation: "discovery",
-				message: `Could not discover saved assets: ${String(cause)}`,
-				path: contentRoot,
-				retrySafe: true
+	return Effect.gen(function* () {
+		const started = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+		const exit = yield* Effect.exit(
+			Effect.tryPromise({
+				try: async () => {
+					const found: string[] = [];
+					const visit = async (directory: string): Promise<void> => {
+						const entries = await readdir(directory, { withFileTypes: true });
+						entries.sort((left, right) => left.name.localeCompare(right.name));
+						for (const entry of entries) {
+							const path = join(directory, entry.name);
+							if (entry.isDirectory()) await visit(path);
+							else if (entry.isFile() && entry.name.endsWith(".uasset")) {
+								found.push(path);
+							}
+						}
+					};
+					await visit(contentRoot);
+					return found;
+				},
+				catch: (cause) =>
+					new AssetReaderError({
+						kind: "discovery",
+						operation: "discovery",
+						message: `Could not discover saved assets: ${String(cause)}`,
+						path: contentRoot,
+						retrySafe: true
+					})
 			})
-	});
+		);
+		const finished = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+		const durationMs = Math.max(0, finished - started);
+		if (Exit.isSuccess(exit)) {
+			yield* Effect.annotateCurrentSpan({ "uasset.asset_count": exit.value.length });
+			yield* recordUassetOperation({
+				durationMs,
+				operation: "discovery",
+				outcome: "ok"
+			});
+			return exit.value;
+		}
+		yield* recordUassetOperation({
+			durationMs,
+			operation: "discovery",
+			outcome: "error"
+		});
+		return yield* exit;
+	}).pipe(
+		Effect.withSpan("unreal_assets.discover_saved_assets", {
+			attributes: { "uasset.operation": "discovery" }
+		})
+	);
 }
 
 function discoverSavedTablesWith(
-	configuration: AssetReaderConfiguration,
+	configuration: ResolvedAssetReaderConfiguration,
 	options: SavedTableCatalogOptions,
 	progress: CatalogProgressStore
 ): Effect.Effect<SavedTableCatalog, AssetReaderError> {
-	return invokeCatalogReader(configuration, options, progress).pipe(
-		Effect.flatMap((stdout) =>
-			decodeOutput({
-				assetPath: options.projectRoot,
+	return Effect.gen(function* () {
+		const started = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+		let payloadBytes = 0;
+		const exit = yield* Effect.exit(
+			invokeCatalogReader(configuration, options, progress).pipe(
+				Effect.flatMap((processOutput) => {
+					payloadBytes = processOutput.payloadBytes;
+					return decodeOutput({
+						assetPath: options.projectRoot,
+						operation: "catalog",
+						output: processOutput.stdout,
+						payloadBytes: processOutput.payloadBytes,
+						decode: Schema.decodeUnknownEffect(SavedTableCatalog)
+					});
+				})
+			)
+		);
+		const finished = yield* Effect.clockWith((clock) => clock.currentTimeMillis);
+		const durationMs = Math.max(0, finished - started);
+		if (Exit.isSuccess(exit)) {
+			const catalog = exit.value;
+			const outcome = catalog.diagnostics.length > 0 ? "partial" : "ok";
+			yield* Effect.annotateCurrentSpan({
+				"uasset.diagnostic_count": catalog.diagnostics.length,
+				"uasset.scanned_assets": catalog.scannedAssets,
+				"uasset.table_count": catalog.tables.length
+			});
+			yield* recordUassetOperation({
+				decodeErrors: catalog.diagnostics.length,
+				durationMs,
 				operation: "catalog",
-				stdout,
-				decode: Schema.decodeUnknownEffect(SavedTableCatalog)
-			})
-		),
+				outcome,
+				payloadBytes
+			});
+			return catalog;
+		}
+		yield* recordUassetOperation({
+			durationMs,
+			operation: "catalog",
+			outcome: "error",
+			payloadBytes
+		});
+		return yield* exit;
+	}).pipe(
 		Effect.withSpan("unreal_assets.discover_saved_tables", {
-			attributes: { "unreal.project_root": options.projectRoot }
+			attributes: {
+				"uasset.operation": "catalog",
+				"uasset.reader_source": configuration.source,
+				"unreal.project_root": options.projectRoot
+			}
 		})
 	);
 }
 
 function makeAssetReader(
-	configuration: AssetReaderConfiguration & { readonly source: "configured" | "path" },
+	configuration: ResolvedAssetReaderConfiguration,
 	progress: CatalogProgressStore
 ): AssetReaderShape {
 	const catalogProgress = Effect.fn("AssetReader.catalogProgress")(() =>

@@ -1,11 +1,15 @@
 //! Semantic property decoding seam.
 
-use crate::archive::Reader;
+use std::borrow::Cow;
+use std::fmt;
+
+use crate::archive::{ErrorPath, NameRef, Reader};
 use crate::package::{Package, PackageIndex};
 use crate::property::{
-    DataTableRowHandleValue, IntPointValue, MapEntry, PropertyError, PropertyRecord,
-    PropertyStream, PropertyTagFlags, PropertyTypeName, PropertyValue, RawReason, TextHistory,
-    TextValue, VectorValue, read_tagged_property_stream,
+    DataTableRowHandleValue, IntPointValue, MapEntry, PropertyError, PropertyStream,
+    PropertyTagFlags, PropertyTypeName, PropertyValue, RawReason, TextHistory, TextValue,
+    VectorValue, read_tagged_property_stream_with_decoder,
+    read_uobject_tagged_property_stream_with_decoder,
 };
 
 /// UE `INDEX_NONE` marks a full container replace in map property payloads.
@@ -26,6 +30,59 @@ struct TypeSpec<'a> {
     tree: &'a PropertyTypeName,
 }
 
+/// Lazily formats `Property.<resolved_name>` only when an error occurs.
+struct LazyPropertyPath<'a> {
+    package: &'a Package,
+    name: NameRef,
+}
+
+impl fmt::Display for LazyPropertyPath<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Property.")?;
+        match self.package.resolve_name_cow(self.name) {
+            Some(name) => formatter.write_str(&name),
+            None => formatter.write_str("Property"),
+        }
+    }
+}
+
+/// Reads and decodes a root UObject tagged-property stream in a single pass.
+pub(crate) fn decode_uobject_tagged_property_stream(
+    reader: &mut Reader<'_>,
+    context: &DecodeContext<'_>,
+    path: &ErrorPath<'_>,
+) -> Result<PropertyStream, PropertyError> {
+    read_uobject_tagged_property_stream_with_decoder(
+        reader,
+        context.versions,
+        &context.package.names,
+        path,
+        |name, type_name, flags, payload| {
+            decode_property_payload(name, type_name, flags, payload, context, 0)
+        },
+    )
+}
+
+/// Reads and decodes a tagged-property stream in a single pass.
+pub(crate) fn decode_tagged_property_stream(
+    reader: &mut Reader<'_>,
+    context: &DecodeContext<'_>,
+    path: &ErrorPath<'_>,
+    capacity_hint: usize,
+    depth: usize,
+) -> Result<PropertyStream, PropertyError> {
+    read_tagged_property_stream_with_decoder(
+        reader,
+        context.versions,
+        &context.package.names,
+        path,
+        capacity_hint,
+        |name, type_name, flags, payload| {
+            decode_property_payload(name, type_name, flags, payload, context, depth)
+        },
+    )
+}
+
 /// Decodes supported property payloads in place.
 ///
 /// Unsupported property types remain represented as raw payload spans. Malformed
@@ -40,188 +97,187 @@ pub fn decode_property_stream_values(
     stream: &mut PropertyStream,
     context: &DecodeContext<'_>,
 ) -> Result<(), PropertyError> {
-    decode_property_stream_values_at_depth(source, stream, context, 0)
-}
-
-fn decode_property_stream_values_at_depth(
-    source: &[u8],
-    stream: &mut PropertyStream,
-    context: &DecodeContext<'_>,
-    depth: usize,
-) -> Result<(), PropertyError> {
+    let reader = Reader::new(source);
     for record in &mut stream.records {
-        decode_property_record(source, record, context, depth)?;
+        let mut payload = reader.bounded(record.payload, "Property.Payload")?;
+        record.value = decode_property_payload(
+            record.name,
+            &record.type_name,
+            record.flags,
+            &mut payload,
+            context,
+            0,
+        )?;
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn decode_property_record(
     source: &[u8],
-    record: &mut PropertyRecord,
+    record: &mut crate::property::PropertyRecord,
     context: &DecodeContext<'_>,
     depth: usize,
 ) -> Result<(), PropertyError> {
-    if record.flags.is_skipped() {
-        record.value = PropertyValue::Raw {
-            reason: RawReason::DecoderRejected("property serialization was skipped".to_owned()),
-        };
-        return Ok(());
-    }
-
-    let Some(type_name) = context.package.resolve_name(record.type_name.name) else {
-        record.value = PropertyValue::Raw {
-            reason: RawReason::DecoderRejected("unresolved property type name".to_owned()),
-        };
-        return Ok(());
-    };
-
     let reader = Reader::new(source);
     let mut payload = reader.bounded(record.payload, "Property.Payload")?;
-    let property_name = context
-        .package
-        .resolve_name(record.name)
-        .unwrap_or_else(|| "Property".to_owned());
-    let path = format!("Property.{property_name}");
+    record.value = decode_property_payload(
+        record.name,
+        &record.type_name,
+        record.flags,
+        &mut payload,
+        context,
+        depth,
+    )?;
+    Ok(())
+}
 
-    let decoded = if record.flags.is_binary_or_native() {
-        match decode_binary_or_native_value(
-            &type_name,
-            &record.type_name,
-            &mut payload,
-            context,
-            &path,
-        ) {
-            Ok(Some(value)) => value,
-            Ok(None) => {
-                record.value = PropertyValue::Raw {
+fn decode_property_payload(
+    name: NameRef,
+    type_tree: &PropertyTypeName,
+    flags: PropertyTagFlags,
+    payload: &mut Reader<'_>,
+    context: &DecodeContext<'_>,
+    depth: usize,
+) -> Result<PropertyValue, PropertyError> {
+    if flags.is_skipped() {
+        return Ok(PropertyValue::Raw {
+            reason: RawReason::DecoderRejected("property serialization was skipped".to_owned()),
+        });
+    }
+
+    let Some(type_name) = context.package.resolve_name_cow(type_tree.name) else {
+        return Ok(PropertyValue::Raw {
+            reason: RawReason::DecoderRejected("unresolved property type name".to_owned()),
+        });
+    };
+
+    let prop_display = LazyPropertyPath {
+        package: context.package,
+        name,
+    };
+    let path = ErrorPath::Display(&prop_display);
+
+    let decoded = if flags.is_binary_or_native() {
+        match decode_binary_or_native_value(&type_name, type_tree, payload, context, &path)? {
+            Some(value) => value,
+            None => {
+                return Ok(PropertyValue::Raw {
                     reason: RawReason::UnsupportedType,
-                };
-                return Ok(());
+                });
             }
-            Err(error) => return Err(error),
         }
     } else {
         match decode_typed_value(
-            source,
             TypeSpec {
                 name: &type_name,
-                tree: &record.type_name,
+                tree: type_tree,
             },
-            record.flags,
-            &mut payload,
+            flags,
+            payload,
             context,
             &path,
             depth,
-        ) {
-            Ok(Some(value)) => value,
-            Ok(None) => {
-                record.value = PropertyValue::Raw {
+        )? {
+            Some(value) => value,
+            None => {
+                return Ok(PropertyValue::Raw {
                     reason: RawReason::UnsupportedType,
-                };
-                return Ok(());
+                });
             }
-            Err(error) => return Err(error),
         }
     };
 
     if payload.remaining() != 0 {
-        record.value = PropertyValue::Raw {
+        return Ok(PropertyValue::Raw {
             reason: RawReason::DecoderRejected(format!(
                 "{} trailing bytes left in decoded {type_name} payload",
                 payload.remaining()
             )),
-        };
-        return Ok(());
+        });
     }
 
-    record.value = decoded;
-    Ok(())
+    Ok(decoded)
 }
 
 fn decode_typed_value(
-    source: &[u8],
     type_spec: TypeSpec<'_>,
     flags: PropertyTagFlags,
     payload: &mut Reader<'_>,
     context: &DecodeContext<'_>,
-    path: &str,
+    path: &ErrorPath<'_>,
     depth: usize,
 ) -> Result<Option<PropertyValue>, PropertyError> {
     match type_spec.name {
         "BoolProperty" => Ok(Some(PropertyValue::Bool(flags.bool_value()))),
         "Int8Property" => Ok(Some(PropertyValue::Int(i64::from(
-            payload.read_i8(&format!("{path}.Int8"))?,
+            payload.read_i8(&path.field("Int8"))?,
         )))),
         "Int16Property" => Ok(Some(PropertyValue::Int(i64::from(
-            payload.read_i16(&format!("{path}.Int16"))?,
+            payload.read_i16(&path.field("Int16"))?,
         )))),
         "IntProperty" | "Int32Property" => Ok(Some(PropertyValue::Int(i64::from(
-            payload.read_i32(&format!("{path}.Int32"))?,
+            payload.read_i32(&path.field("Int32"))?,
         )))),
         "Int64Property" => Ok(Some(PropertyValue::Int(
-            payload.read_i64(&format!("{path}.Int64"))?,
+            payload.read_i64(&path.field("Int64"))?,
         ))),
         "UInt8Property" => Ok(Some(PropertyValue::UInt(u64::from(
-            payload.read_u8(&format!("{path}.UInt8"))?,
+            payload.read_u8(&path.field("UInt8"))?,
         )))),
         // A `ByteProperty` backed by a `UEnum` serializes its value as the enum
         // entry `FName` (8 bytes); a plain byte serializes as a single `u8`
         // (`UByteProperty::SerializeItem`). The payload size disambiguates.
         "ByteProperty" if payload.remaining() != 1 => Ok(Some(PropertyValue::Enum(
-            payload.read_name_ref(&format!("{path}.Enum"))?,
+            payload.read_name_ref(&path.field("Enum"))?,
         ))),
         "ByteProperty" => Ok(Some(PropertyValue::UInt(u64::from(
-            payload.read_u8(&format!("{path}.UInt8"))?,
+            payload.read_u8(&path.field("UInt8"))?,
         )))),
         "UInt16Property" => Ok(Some(PropertyValue::UInt(u64::from(
-            payload.read_u16(&format!("{path}.UInt16"))?,
+            payload.read_u16(&path.field("UInt16"))?,
         )))),
         "UInt32Property" => Ok(Some(PropertyValue::UInt(u64::from(
-            payload.read_u32(&format!("{path}.UInt32"))?,
+            payload.read_u32(&path.field("UInt32"))?,
         )))),
         "UInt64Property" => Ok(Some(PropertyValue::UInt(
-            payload.read_u64(&format!("{path}.UInt64"))?,
+            payload.read_u64(&path.field("UInt64"))?,
         ))),
         "FloatProperty" => Ok(Some(PropertyValue::Float(
-            payload.read_f32(&format!("{path}.Float"))?,
+            payload.read_f32(&path.field("Float"))?,
         ))),
         "DoubleProperty" => Ok(Some(PropertyValue::Double(
-            payload.read_f64(&format!("{path}.Double"))?,
+            payload.read_f64(&path.field("Double"))?,
         ))),
         "NameProperty" => Ok(Some(PropertyValue::Name(
-            payload.read_name_ref(&format!("{path}.Name"))?,
+            payload.read_name_ref(&path.field("Name"))?,
         ))),
         "EnumProperty" => Ok(Some(PropertyValue::Enum(
-            payload.read_name_ref(&format!("{path}.Enum"))?,
+            payload.read_name_ref(&path.field("Enum"))?,
         ))),
         "StrProperty" => Ok(Some(PropertyValue::String(
-            payload.read_fstring(&format!("{path}.String"))?,
+            payload.read_fstring(&path.field("String"))?,
         ))),
-        "TextProperty" => {
-            decode_text_value(payload, path).map(|text| text.map(PropertyValue::Text))
-        }
+        "TextProperty" => decode_text_value(payload, path)
+            .map(|text| text.map(|t| PropertyValue::Text(Box::new(t)))),
         "ObjectProperty" | "ClassProperty" | "WeakObjectProperty" => {
             Ok(Some(PropertyValue::ObjectRef(PackageIndex::from_raw(
-                payload.read_i32(&format!("{path}.ObjectRef"))?,
+                payload.read_i32(&path.field("ObjectRef"))?,
             ))))
         }
         "LazyObjectProperty" => Ok(Some(PropertyValue::Guid(
-            payload.read_guid(&format!("{path}.Guid"))?,
+            payload.read_guid(&path.field("Guid"))?,
         ))),
         "SoftObjectProperty" => Ok(Some(PropertyValue::SoftObjectPath(
             decode_soft_object_path(payload, path, context)?,
         ))),
         "ArrayProperty" => {
-            decode_array_value(source, type_spec.tree, payload, context, path, depth).map(Some)
+            decode_array_value(type_spec.tree, payload, context, path, depth).map(Some)
         }
-        "SetProperty" => {
-            decode_set_value(source, type_spec.tree, payload, context, path, depth).map(Some)
-        }
-        "MapProperty" => {
-            decode_map_value(source, type_spec.tree, payload, context, path, depth).map(Some)
-        }
+        "SetProperty" => decode_set_value(type_spec.tree, payload, context, path, depth).map(Some),
+        "MapProperty" => decode_map_value(type_spec.tree, payload, context, path, depth).map(Some),
         "StructProperty" => {
-            decode_struct_value(source, type_spec.tree, payload, context, path, depth).map(Some)
+            decode_struct_value(type_spec.tree, payload, context, path, depth).map(Some)
         }
         _ => Ok(None),
     }
@@ -234,7 +290,7 @@ fn decode_typed_value(
 /// asset path plus optional `FUtf8String` subpath.
 fn decode_soft_object_path(
     payload: &mut Reader<'_>,
-    path: &str,
+    path: &ErrorPath<'_>,
     context: &DecodeContext<'_>,
 ) -> Result<String, PropertyError> {
     if !context.package.soft_object_paths.is_empty() {
@@ -242,19 +298,19 @@ fn decode_soft_object_path(
             return Err(PropertyError::new(
                 crate::property::PropertyErrorKind::MalformedData,
                 Some(payload.tell()),
-                path,
+                path.to_string(),
                 format!(
                     "table-backed soft object path payload must be exactly 4 bytes, got {}",
                     payload.remaining()
                 ),
             ));
         }
-        let index = payload.read_i32(&format!("{path}.SoftObjectPathIndex"))?;
+        let index = payload.read_i32(&path.field("SoftObjectPathIndex"))?;
         if index < 0 {
             return Err(PropertyError::new(
                 crate::property::PropertyErrorKind::MalformedData,
                 Some(payload.tell() - 4),
-                path,
+                path.to_string(),
                 format!("soft object path index must be non-negative, got {index}"),
             ));
         }
@@ -262,7 +318,7 @@ fn decode_soft_object_path(
             PropertyError::new(
                 crate::property::PropertyErrorKind::MalformedData,
                 Some(payload.tell()),
-                path,
+                path.to_string(),
                 format!("soft object path index does not fit in usize: {error}"),
             )
         })?;
@@ -275,7 +331,7 @@ fn decode_soft_object_path(
                 PropertyError::new(
                     crate::property::PropertyErrorKind::MalformedData,
                     Some(payload.tell()),
-                    path,
+                    path.to_string(),
                     format!(
                         "soft object path index {index} is out of range (table size {})",
                         context.package.soft_object_paths.len()
@@ -294,7 +350,7 @@ fn decode_binary_or_native_value(
     type_tree: &PropertyTypeName,
     payload: &mut Reader<'_>,
     context: &DecodeContext<'_>,
-    path: &str,
+    path: &ErrorPath<'_>,
 ) -> Result<Option<PropertyValue>, PropertyError> {
     if type_name == "StructProperty" {
         match resolve_struct_type_name(context.package, type_tree).as_deref() {
@@ -317,231 +373,189 @@ fn decode_binary_or_native_value(
 
 fn decode_int_point_value(
     payload: &mut Reader<'_>,
-    path: &str,
+    path: &ErrorPath<'_>,
 ) -> Result<IntPointValue, PropertyError> {
     if payload.remaining() != 8 {
         return Err(PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             Some(payload.tell()),
-            path,
+            path.to_string(),
             format!("unsupported FIntPoint payload size {}", payload.remaining()),
         ));
     }
 
+    let bytes = payload.read_array::<8>(path)?;
     Ok(IntPointValue {
-        x: payload.read_i32(&format!("{path}.X"))?,
-        y: payload.read_i32(&format!("{path}.Y"))?,
+        x: i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        y: i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
     })
 }
 
 fn decode_array_value(
-    source: &[u8],
     type_tree: &PropertyTypeName,
     payload: &mut Reader<'_>,
     context: &DecodeContext<'_>,
-    path: &str,
+    path: &ErrorPath<'_>,
     depth: usize,
 ) -> Result<PropertyValue, PropertyError> {
     let (inner_type, inner_name) = resolve_inner_type(context, type_tree, path, "ArrayProperty")?;
 
-    let count = payload.read_count(&format!("{path}.Count"))?;
+    let count_path = path.field("Count");
+    let count = payload.read_count(&count_path)?;
     let capacity = payload.checked_vec_capacity::<PropertyValue>(
         count,
         minimum_serialized_size(&inner_name, inner_type),
-        &format!("{path}.Count"),
+        &count_path,
     )?;
     let mut values = Vec::with_capacity(capacity);
+    let inner_spec = TypeSpec {
+        name: &inner_name,
+        tree: inner_type,
+    };
     for index in 0..count {
-        let element_path = format!("{path}[{index}]");
+        let element_path = path.index(index);
         values.push(
-            decode_container_element(
-                source,
-                TypeSpec {
-                    name: &inner_name,
-                    tree: inner_type,
-                },
-                payload,
-                context,
-                &element_path,
-                depth,
-            )?
-            .ok_or_else(|| {
-                unsupported_container_type(payload, &element_path, "array element", &inner_name)
-            })?,
+            decode_container_element(inner_spec, payload, context, &element_path, depth)?
+                .ok_or_else(|| {
+                    unsupported_container_type(payload, &element_path, "array element", &inner_name)
+                })?,
         );
     }
     Ok(PropertyValue::Array(values))
 }
 
 fn decode_set_value(
-    source: &[u8],
     type_tree: &PropertyTypeName,
     payload: &mut Reader<'_>,
     context: &DecodeContext<'_>,
-    path: &str,
+    path: &ErrorPath<'_>,
     depth: usize,
 ) -> Result<PropertyValue, PropertyError> {
     let (element_type, element_name) = resolve_inner_type(context, type_tree, path, "SetProperty")?;
+    let elem_spec = TypeSpec {
+        name: &element_name,
+        tree: element_type,
+    };
 
-    let remove_count = payload.read_i32(&format!("{path}.ElementsToRemove.Count"))?;
+    let remove_root = path.field("ElementsToRemove");
+    let remove_count_path = remove_root.field("Count");
+    let remove_count = payload.read_i32(&remove_count_path)?;
     if remove_count < 0 {
         return Err(PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             Some(payload.tell()),
-            path,
+            path.to_string(),
             format!("set ElementsToRemove count must be non-negative, got {remove_count}"),
         ));
     }
     payload.checked_vec_capacity::<PropertyValue>(
-        usize::try_from(remove_count).expect("non-negative i32 fits in usize"),
+        remove_count as usize,
         minimum_serialized_size(&element_name, element_type),
-        &format!("{path}.ElementsToRemove.Count"),
+        &remove_count_path,
     )?;
-    for index in 0..remove_count {
-        let element_path = format!("{path}.ElementsToRemove[{index}]");
-        decode_container_element(
-            source,
-            TypeSpec {
-                name: &element_name,
-                tree: element_type,
-            },
-            payload,
-            context,
-            &element_path,
-            depth,
-        )?
-        .ok_or_else(|| {
-            unsupported_container_type(payload, &element_path, "set element", &element_name)
-        })?;
+    for index in 0..remove_count as usize {
+        let element_path = remove_root.index(index);
+        decode_container_element(elem_spec, payload, context, &element_path, depth)?.ok_or_else(
+            || unsupported_container_type(payload, &element_path, "set element", &element_name),
+        )?;
     }
 
-    let count = payload.read_count(&format!("{path}.Elements.Count"))?;
+    let elements_root = path.field("Elements");
+    let elements_count_path = elements_root.field("Count");
+    let count = payload.read_count(&elements_count_path)?;
     let capacity = payload.checked_vec_capacity::<PropertyValue>(
         count,
         minimum_serialized_size(&element_name, element_type),
-        &format!("{path}.Elements.Count"),
+        &elements_count_path,
     )?;
     let mut values = Vec::with_capacity(capacity);
     for index in 0..count {
-        let element_path = format!("{path}.Elements[{index}]");
+        let element_path = elements_root.index(index);
         values.push(
-            decode_container_element(
-                source,
-                TypeSpec {
-                    name: &element_name,
-                    tree: element_type,
-                },
-                payload,
-                context,
-                &element_path,
-                depth,
-            )?
-            .ok_or_else(|| {
-                unsupported_container_type(payload, &element_path, "set element", &element_name)
-            })?,
+            decode_container_element(elem_spec, payload, context, &element_path, depth)?
+                .ok_or_else(|| {
+                    unsupported_container_type(payload, &element_path, "set element", &element_name)
+                })?,
         );
     }
     Ok(PropertyValue::Set(values))
 }
 
 fn decode_map_value(
-    source: &[u8],
     type_tree: &PropertyTypeName,
     payload: &mut Reader<'_>,
     context: &DecodeContext<'_>,
-    path: &str,
+    path: &ErrorPath<'_>,
     depth: usize,
 ) -> Result<PropertyValue, PropertyError> {
     let (key_type, key_name) = resolve_map_key_type(context, type_tree, path)?;
     let (value_type, value_name) = resolve_map_value_type(context, type_tree, path)?;
+    let key_spec = TypeSpec {
+        name: &key_name,
+        tree: key_type,
+    };
+    let value_spec = TypeSpec {
+        name: &value_name,
+        tree: value_type,
+    };
 
-    let keys_to_remove = payload.read_i32(&format!("{path}.KeysToRemove.Count"))?;
+    let remove_root = path.field("KeysToRemove");
+    let remove_count_path = remove_root.field("Count");
+    let keys_to_remove = payload.read_i32(&remove_count_path)?;
     if keys_to_remove > 0 {
         payload.checked_vec_capacity::<PropertyValue>(
-            usize::try_from(keys_to_remove).expect("positive i32 fits in usize"),
+            keys_to_remove as usize,
             minimum_serialized_size(&key_name, key_type),
-            &format!("{path}.KeysToRemove.Count"),
+            &remove_count_path,
         )?;
-        for index in 0..keys_to_remove {
-            let key_path = format!("{path}.KeysToRemove[{index}]");
-            decode_container_element(
-                source,
-                TypeSpec {
-                    name: &key_name,
-                    tree: key_type,
-                },
-                payload,
-                context,
-                &key_path,
-                depth,
-            )?
-            .ok_or_else(|| unsupported_container_type(payload, &key_path, "map key", &key_name))?;
+        for index in 0..keys_to_remove as usize {
+            let key_path = remove_root.index(index);
+            decode_container_element(key_spec, payload, context, &key_path, depth)?.ok_or_else(
+                || unsupported_container_type(payload, &key_path, "map key", &key_name),
+            )?;
         }
     } else if keys_to_remove != 0 && keys_to_remove != INDEX_NONE {
         return Err(PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             Some(payload.tell()),
-            path,
+            path.to_string(),
             format!("unexpected map KeysToRemove count {keys_to_remove}"),
         ));
     }
 
-    let count = payload.read_count(&format!("{path}.Entries.Count"))?;
+    let entries_root = path.field("Entries");
+    let entries_count_path = entries_root.field("Count");
+    let count = payload.read_count(&entries_count_path)?;
     let entry_minimum = minimum_serialized_size(&key_name, key_type)
         .saturating_add(minimum_serialized_size(&value_name, value_type));
-    let capacity = payload.checked_vec_capacity::<MapEntry>(
-        count,
-        entry_minimum,
-        &format!("{path}.Entries.Count"),
-    )?;
+    let capacity =
+        payload.checked_vec_capacity::<MapEntry>(count, entry_minimum, &entries_count_path)?;
     let mut entries = Vec::with_capacity(capacity);
     for index in 0..count {
-        let entry_path = format!("{path}.Entries[{index}]");
-        let key_path = format!("{entry_path}.Key");
-        let value_path = format!("{entry_path}.Value");
-        let key = decode_container_element(
-            source,
-            TypeSpec {
-                name: &key_name,
-                tree: key_type,
-            },
-            payload,
-            context,
-            &key_path,
-            depth,
-        )?
-        .ok_or_else(|| unsupported_container_type(payload, &key_path, "map key", &key_name))?;
-        let value = decode_container_element(
-            source,
-            TypeSpec {
-                name: &value_name,
-                tree: value_type,
-            },
-            payload,
-            context,
-            &value_path,
-            depth,
-        )?
-        .ok_or_else(|| {
-            unsupported_container_type(payload, &value_path, "map value", &value_name)
-        })?;
+        let entry_path = entries_root.index(index);
+        let key_path = entry_path.field("Key");
+        let value_path = entry_path.field("Value");
+        let key = decode_container_element(key_spec, payload, context, &key_path, depth)?
+            .ok_or_else(|| unsupported_container_type(payload, &key_path, "map key", &key_name))?;
+        let value = decode_container_element(value_spec, payload, context, &value_path, depth)?
+            .ok_or_else(|| {
+                unsupported_container_type(payload, &value_path, "map value", &value_name)
+            })?;
         entries.push(MapEntry { key, value });
     }
     Ok(PropertyValue::Map(entries))
 }
 
 fn decode_container_element(
-    source: &[u8],
     type_spec: TypeSpec<'_>,
     payload: &mut Reader<'_>,
     context: &DecodeContext<'_>,
-    path: &str,
+    path: &ErrorPath<'_>,
     depth: usize,
 ) -> Result<Option<PropertyValue>, PropertyError> {
     if type_spec.name == "SoftObjectProperty" && !context.package.soft_object_paths.is_empty() {
         let mut element_payload = payload.take_bounded(4, path)?;
         return decode_typed_value(
-            source,
             type_spec,
             PropertyTagFlags::default(),
             &mut element_payload,
@@ -552,12 +566,8 @@ fn decode_container_element(
     }
 
     if let Some(byte_count) = fixed_serialized_size(type_spec.name, type_spec.tree) {
-        let mut element_payload = payload.take_bounded(
-            u64::try_from(byte_count).expect("fixed payload size fits in u64"),
-            path,
-        )?;
+        let mut element_payload = payload.take_bounded(byte_count as u64, path)?;
         return decode_typed_value(
-            source,
             type_spec,
             PropertyTagFlags::default(),
             &mut element_payload,
@@ -568,7 +578,6 @@ fn decode_container_element(
     }
 
     decode_typed_value(
-        source,
         type_spec,
         PropertyTagFlags::default(),
         payload,
@@ -580,14 +589,14 @@ fn decode_container_element(
 
 fn unsupported_container_type(
     payload: &Reader<'_>,
-    path: &str,
+    path: &ErrorPath<'_>,
     role: &str,
     type_name: &str,
 ) -> PropertyError {
     PropertyError::new(
         crate::property::PropertyErrorKind::MalformedData,
         Some(payload.tell()),
-        path,
+        path.to_string(),
         format!("unsupported {role} type {type_name}"),
     )
 }
@@ -616,24 +625,24 @@ fn fixed_serialized_size(type_name: &str, type_tree: &PropertyTypeName) -> Optio
 }
 
 fn resolve_inner_type<'a>(
-    context: &DecodeContext<'_>,
+    context: &'a DecodeContext<'_>,
     type_tree: &'a PropertyTypeName,
-    path: &str,
+    path: &ErrorPath<'_>,
     property_kind: &str,
-) -> Result<(&'a PropertyTypeName, String), PropertyError> {
+) -> Result<(&'a PropertyTypeName, Cow<'a, str>), PropertyError> {
     let Some(inner_type) = type_tree.parameters.first() else {
         return Err(PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             Some(0),
-            path,
+            path.to_string(),
             format!("{property_kind} is missing its inner type parameter"),
         ));
     };
-    let Some(inner_name) = context.package.resolve_name(inner_type.name) else {
+    let Some(inner_name) = context.package.resolve_name_cow(inner_type.name) else {
         return Err(PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             Some(0),
-            path,
+            path.to_string(),
             format!("{property_kind} has an unresolved inner type name"),
         ));
     };
@@ -641,23 +650,23 @@ fn resolve_inner_type<'a>(
 }
 
 fn resolve_map_key_type<'a>(
-    context: &DecodeContext<'_>,
+    context: &'a DecodeContext<'_>,
     type_tree: &'a PropertyTypeName,
-    path: &str,
-) -> Result<(&'a PropertyTypeName, String), PropertyError> {
+    path: &ErrorPath<'_>,
+) -> Result<(&'a PropertyTypeName, Cow<'a, str>), PropertyError> {
     let Some(key_type) = type_tree.parameters.first() else {
         return Err(PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             Some(0),
-            path,
+            path.to_string(),
             "MapProperty is missing its key type parameter",
         ));
     };
-    let Some(key_name) = context.package.resolve_name(key_type.name) else {
+    let Some(key_name) = context.package.resolve_name_cow(key_type.name) else {
         return Err(PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             Some(0),
-            path,
+            path.to_string(),
             "MapProperty has an unresolved key type name",
         ));
     };
@@ -665,23 +674,23 @@ fn resolve_map_key_type<'a>(
 }
 
 fn resolve_map_value_type<'a>(
-    context: &DecodeContext<'_>,
+    context: &'a DecodeContext<'_>,
     type_tree: &'a PropertyTypeName,
-    path: &str,
-) -> Result<(&'a PropertyTypeName, String), PropertyError> {
+    path: &ErrorPath<'_>,
+) -> Result<(&'a PropertyTypeName, Cow<'a, str>), PropertyError> {
     let Some(value_type) = type_tree.parameters.get(1) else {
         return Err(PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             Some(0),
-            path,
+            path.to_string(),
             "MapProperty is missing its value type parameter",
         ));
     };
-    let Some(value_name) = context.package.resolve_name(value_type.name) else {
+    let Some(value_name) = context.package.resolve_name_cow(value_type.name) else {
         return Err(PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             Some(0),
-            path,
+            path.to_string(),
             "MapProperty has an unresolved value type name",
         ));
     };
@@ -689,70 +698,67 @@ fn resolve_map_value_type<'a>(
 }
 
 fn decode_struct_value(
-    source: &[u8],
     type_tree: &PropertyTypeName,
     payload: &mut Reader<'_>,
     context: &DecodeContext<'_>,
-    path: &str,
+    path: &ErrorPath<'_>,
     depth: usize,
 ) -> Result<PropertyValue, PropertyError> {
     if depth >= MAX_PROPERTY_DECODE_DEPTH {
         return Err(PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             Some(payload.tell()),
-            path,
+            path.to_string(),
             format!("property value nesting exceeds depth limit {MAX_PROPERTY_DECODE_DEPTH}"),
         ));
     }
-    let mut stream =
-        read_tagged_property_stream(payload, context.versions, &context.package.names, path)?;
-    decode_property_stream_values_at_depth(source, &mut stream, context, depth + 1)?;
+    let stream = decode_tagged_property_stream(payload, context, path, 0, depth + 1)?;
     if resolve_struct_type_name(context.package, type_tree).as_deref() == Some("DataTableRowHandle")
     {
         return decode_data_table_row_handle(&stream, context, path);
     }
-    Ok(PropertyValue::Struct(stream))
+    Ok(PropertyValue::Struct(Box::new(stream)))
 }
 
 fn decode_data_table_row_handle(
     stream: &PropertyStream,
     context: &DecodeContext<'_>,
-    path: &str,
+    path: &ErrorPath<'_>,
 ) -> Result<PropertyValue, PropertyError> {
     let mut table = None;
     let mut row_name = None;
     for record in &stream.records {
-        match context.package.resolve_name(record.name).as_deref() {
-            Some("DataTable") => match record.value {
+        if context.package.name_eq(record.name, "DataTable") {
+            match record.value {
                 PropertyValue::ObjectRef(value) => table = Some(value),
                 _ => {
                     return Err(PropertyError::new(
                         crate::property::PropertyErrorKind::MalformedData,
                         Some(record.payload.offset()),
-                        path,
+                        path.to_string(),
                         "FDataTableRowHandle.DataTable is not an object reference",
                     ));
                 }
-            },
-            Some("RowName") => match record.value {
+            }
+        } else if context.package.name_eq(record.name, "RowName") {
+            match record.value {
                 PropertyValue::Name(value) => row_name = Some(value),
                 _ => {
                     return Err(PropertyError::new(
                         crate::property::PropertyErrorKind::MalformedData,
                         Some(record.payload.offset()),
-                        path,
+                        path.to_string(),
                         "FDataTableRowHandle.RowName is not a name",
                     ));
                 }
-            },
-            _ => {}
+            }
         }
     }
     let table = table.ok_or_else(|| {
         PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             None,
-            path,
+            path.to_string(),
             "FDataTableRowHandle is missing DataTable",
         )
     })?;
@@ -760,7 +766,7 @@ fn decode_data_table_row_handle(
         PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             None,
-            path,
+            path.to_string(),
             "FDataTableRowHandle is missing RowName",
         )
     })?;
@@ -772,14 +778,13 @@ fn decode_data_table_row_handle(
 
 fn decode_text_value(
     payload: &mut Reader<'_>,
-    path: &str,
+    path: &ErrorPath<'_>,
 ) -> Result<Option<TextValue>, PropertyError> {
-    let _flags = payload.read_i32(&format!("{path}.Flags"))?;
-    let history_type = payload.read_i8(&format!("{path}.HistoryType"))?;
+    let _flags = payload.read_i32(&path.field("Flags"))?;
+    let history_type = payload.read_i8(&path.field("HistoryType"))?;
 
     if history_type == -1 {
-        let _has_culture_invariant =
-            read_archive_bool(payload, &format!("{path}.CultureInvariant"))?;
+        let _has_culture_invariant = read_archive_bool(payload, &path.field("CultureInvariant"))?;
         return Ok(Some(TextValue {
             source: String::new(),
             history: TextHistory::None,
@@ -787,9 +792,9 @@ fn decode_text_value(
     }
 
     if history_type == 0 {
-        let namespace = payload.read_fstring(&format!("{path}.Namespace"))?;
-        let key = payload.read_fstring(&format!("{path}.Key"))?;
-        let source = payload.read_fstring(&format!("{path}.SourceString"))?;
+        let namespace = payload.read_fstring(&path.field("Namespace"))?;
+        let key = payload.read_fstring(&path.field("Key"))?;
+        let source = payload.read_fstring(&path.field("SourceString"))?;
         return Ok(Some(TextValue {
             source,
             history: TextHistory::Base { namespace, key },
@@ -799,32 +804,57 @@ fn decode_text_value(
     Ok(None)
 }
 
-fn decode_vector_value(payload: &mut Reader<'_>, path: &str) -> Result<VectorValue, PropertyError> {
+fn decode_vector_value(
+    payload: &mut Reader<'_>,
+    path: &ErrorPath<'_>,
+) -> Result<VectorValue, PropertyError> {
     match payload.remaining() {
-        12 => Ok(VectorValue {
-            x: f64::from(payload.read_f32(&format!("{path}.X"))?),
-            y: f64::from(payload.read_f32(&format!("{path}.Y"))?),
-            z: f64::from(payload.read_f32(&format!("{path}.Z"))?),
-        }),
-        24 => Ok(VectorValue {
-            x: payload.read_f64(&format!("{path}.X"))?,
-            y: payload.read_f64(&format!("{path}.Y"))?,
-            z: payload.read_f64(&format!("{path}.Z"))?,
-        }),
+        12 => {
+            let bytes = payload.read_array::<12>(path)?;
+            Ok(VectorValue {
+                x: f64::from(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                y: f64::from(f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])),
+                z: f64::from(f32::from_le_bytes([
+                    bytes[8], bytes[9], bytes[10], bytes[11],
+                ])),
+            })
+        }
+        24 => {
+            let bytes = payload.read_array::<24>(path)?;
+            Ok(VectorValue {
+                x: f64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]),
+                y: f64::from_le_bytes([
+                    bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                    bytes[15],
+                ]),
+                z: f64::from_le_bytes([
+                    bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                    bytes[23],
+                ]),
+            })
+        }
         remaining => Err(PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             Some(payload.tell()),
-            path,
+            path.to_string(),
             format!("unsupported FVector payload size {remaining}"),
         )),
     }
 }
 
-fn resolve_struct_type_name(package: &Package, type_tree: &PropertyTypeName) -> Option<String> {
-    package.resolve_name(type_tree.parameters.first()?.name)
+fn resolve_struct_type_name<'a>(
+    package: &'a Package,
+    type_tree: &PropertyTypeName,
+) -> Option<Cow<'a, str>> {
+    package.resolve_name_cow(type_tree.parameters.first()?.name)
 }
 
-fn read_archive_bool(reader: &mut Reader<'_>, path: &str) -> Result<bool, PropertyError> {
+fn read_archive_bool(
+    reader: &mut Reader<'_>,
+    path: &(impl fmt::Display + ?Sized),
+) -> Result<bool, PropertyError> {
     let offset = reader.tell();
     match reader.read_u32(path)? {
         0 => Ok(false),
@@ -832,7 +862,7 @@ fn read_archive_bool(reader: &mut Reader<'_>, path: &str) -> Result<bool, Proper
         value => Err(PropertyError::new(
             crate::property::PropertyErrorKind::MalformedData,
             Some(offset),
-            path,
+            path.to_string(),
             format!("serialized bool must be 0 or 1, got {value}"),
         )),
     }
@@ -1116,10 +1146,10 @@ mod tests {
         let value = decode_record(names, 0, Vec::new(), PropertyTagFlags(0), &payload);
         assert_eq!(
             value,
-            PropertyValue::Text(TextValue {
+            PropertyValue::Text(Box::new(TextValue {
                 source: String::new(),
                 history: TextHistory::None,
-            })
+            }))
         );
     }
 
@@ -1136,13 +1166,13 @@ mod tests {
         let value = decode_record(names, 0, Vec::new(), PropertyTagFlags(0), &payload);
         assert_eq!(
             value,
-            PropertyValue::Text(TextValue {
+            PropertyValue::Text(Box::new(TextValue {
                 source: "Hello".to_owned(),
                 history: TextHistory::Base {
                     namespace: String::new(),
                     key: "deadbeef".to_owned(),
                 },
-            })
+            }))
         );
     }
 

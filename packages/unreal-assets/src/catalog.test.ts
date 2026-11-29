@@ -86,10 +86,13 @@ describe("saved DataTable catalog", () => {
 				package_flags: 0,
 				summary_size: 256,
 				total_header_size: 512,
+				names: { count: 0, offset: 0 },
+				imports: { count: 0, offset: 0 },
+				exports: { count: 0, offset: 0 },
 				version: { legacy_file: -9, legacy_ue3: 864, licensee: 0, ue4: 522, ue5: 1018 }
 			},
 			path: "C:/Project/Content/Textures/T_Broken.uasset",
-			schema_version: 7,
+			schema_version: 8,
 			status: "partial"
 		});
 

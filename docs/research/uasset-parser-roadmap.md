@@ -8,9 +8,9 @@ TypeScript process boundary. Priorities are ordered by impact divided by impleme
 | 1        | Preserve UE5 `FVector` double precision                           | High   | Small        | Complete |
 | 2        | Preserve structured parser diagnostics in TypeScript              | Medium | Small        | Complete |
 | 3        | Add value-level real-fixture conformance tests                    | High   | Medium       | Complete |
-| 4        | Define a language-neutral inspection schema                       | High   | Medium       | Planned  |
+| 4        | Define a language-neutral inspection schema                       | High   | Medium       | Complete |
 | 5        | Add a minimal batched catalog operation                           | High   | Medium       | Complete |
-| 6        | Bound file and stdin input before allocation                      | Medium | Small/medium | Planned  |
+| 6        | Bound file and stdin input before allocation                      | Medium | Small/medium | Complete |
 | 7        | Expand property and native-struct codecs from a capability matrix | High   | Large        | Planned  |
 | 8        | Add fuzz targets and a malformed-package regression corpus        | High   | Medium/large | Planned  |
 | 9        | Keep capability and compatibility documentation current           | Low    | Small        | Complete |
@@ -37,3 +37,15 @@ Catalog discovery now reads only the package header needed for names, imports, e
 class paths. It does not decode DataTable rows. A versioned cache stores path, size, modified time,
 classification, and diagnostics; changed signatures are the only entries reparsed. Full payload
 decoding remains the selected-table operation.
+
+Inspection v8 is defined by the [shared JSON Schema](../../packages/protocol/contracts/uasset-inspection/README.md).
+Before v8, Rust exposed eight decoded asset families through a flat record and TypeScript accepted
+only StringTable, UObject, and the DataTable family. The reader also lost package table metadata,
+required a non-null UE3 version and resolved row structure, and surfaced fatal JSON errors as process
+text. The shared contract covers the asset variants, package metadata and diagnostics, and preserves
+64-bit integers and non-finite floats across the process boundary.
+
+Full-package `inspect` and `authoring` reads default to 256 MiB for both files and stdin. Use
+`--max-input-bytes <bytes>` to override that input limit. The parser applies its own allocation
+limits during decoding. Input-limit failures report `resource_limit` and exit code 7. Catalog
+cache reads have a fixed 256 MiB cap and treat oversized or invalid caches as cache misses.

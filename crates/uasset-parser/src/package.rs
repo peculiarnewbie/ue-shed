@@ -1,9 +1,10 @@
 //! Classic Unreal package summary parsing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::archive::{ArchiveError, ArchiveErrorKind, Guid, IoHash, Reader, Span};
+use crate::archive::{ArchiveError, ArchiveErrorKind, ErrorPath, Guid, IoHash, Reader, Span};
 use crate::version::{PackageFlags, VersionContext};
 
 pub const PACKAGE_FILE_TAG: u32 = 0x9E2A_83C1;
@@ -394,7 +395,25 @@ impl Package {
 
     #[must_use]
     pub fn resolve_name(&self, name: crate::archive::NameRef) -> Option<String> {
-        resolve_name_ref(&self.names, name).ok()
+        self.resolve_name_cow(name).map(Cow::into_owned)
+    }
+
+    /// Resolves a `NameRef` without allocating when its instance number is `0`.
+    #[inline]
+    #[must_use]
+    pub fn resolve_name_cow(&self, name: crate::archive::NameRef) -> Option<Cow<'_, str>> {
+        resolve_name_ref_cow(&self.names, name).ok()
+    }
+
+    /// Checks whether a `NameRef` equals an unnumbered literal without allocating.
+    #[inline]
+    #[must_use]
+    pub fn name_eq(&self, name: crate::archive::NameRef, expected: &str) -> bool {
+        name.number() == 0
+            && self
+                .names
+                .get(name.index().get() as usize)
+                .is_some_and(|base| base == expected)
     }
 
     #[must_use]
@@ -574,8 +593,8 @@ impl PackageSummary {
 
         let raw_generations = reader.read_tarray("Summary.Generations", 8, |reader, index| {
             Ok((
-                reader.read_i32(&format!("Summary.Generations[{index}].ExportCount"))?,
-                reader.read_i32(&format!("Summary.Generations[{index}].NameCount"))?,
+                reader.read_i32(&format_args!("Summary.Generations[{index}].ExportCount"))?,
+                reader.read_i32(&format_args!("Summary.Generations[{index}].NameCount"))?,
             ))
         })?;
         let generations = raw_generations
@@ -585,11 +604,11 @@ impl PackageSummary {
                 Ok(GenerationInfo {
                     export_count: checked_non_negative_i32(
                         export_count,
-                        &format!("Summary.Generations[{index}].ExportCount"),
+                        &format_args!("Summary.Generations[{index}].ExportCount"),
                     )?,
                     name_count: checked_non_negative_i32(
                         name_count,
-                        &format!("Summary.Generations[{index}].NameCount"),
+                        &format_args!("Summary.Generations[{index}].NameCount"),
                     )?,
                 })
             })
@@ -617,7 +636,7 @@ impl PackageSummary {
         let compression_flags = reader.read_u32("Summary.CompressionFlags")?;
         let compressed_chunks =
             reader.read_tarray("Summary.CompressedChunks", 16, |reader, index| {
-                reader.skip(16, &format!("Summary.CompressedChunks[{index}]"))?;
+                reader.skip(16, &format_args!("Summary.CompressedChunks[{index}]"))?;
                 Ok(())
             })?;
         if !compressed_chunks.is_empty() {
@@ -632,7 +651,7 @@ impl PackageSummary {
         let package_source = reader.read_u32("Summary.PackageSource")?;
         let _: Vec<String> =
             reader.read_tarray("Summary.AdditionalPackagesToCook", 4, |reader, index| {
-                reader.read_fstring(&format!("Summary.AdditionalPackagesToCook[{index}]"))
+                reader.read_fstring(&format_args!("Summary.AdditionalPackagesToCook[{index}]"))
             })?;
         if legacy_file_version > -7 {
             let allocation_count =
@@ -657,7 +676,7 @@ impl PackageSummary {
             .transpose()?;
         let chunk_ids = if versions.is_at_least_ue4(UE4_CHANGED_CHUNK_ID_TO_ARRAY) {
             reader.read_tarray("Summary.ChunkIDs", 4, |reader, index| {
-                reader.read_i32(&format!("Summary.ChunkIDs[{index}]"))
+                reader.read_i32(&format_args!("Summary.ChunkIDs[{index}]"))
             })?
         } else {
             Vec::new()
@@ -857,27 +876,28 @@ fn read_custom_versions(
     let capacity =
         reader.checked_vec_capacity::<CustomVersion>(count, 8, "Summary.CustomVersions.Count")?;
     let mut versions = Vec::with_capacity(capacity);
+    let root = ErrorPath::Root("Summary.CustomVersions");
     for index in 0..count {
-        let path = format!("Summary.CustomVersions[{index}]");
+        let path = root.index(index);
         let version = match legacy_file_version {
             -2 => CustomVersion {
                 key: Guid {
                     a: 0,
                     b: 0,
                     c: 0,
-                    d: reader.read_u32(&format!("{path}.Tag"))?,
+                    d: reader.read_u32(&path.field("Tag"))?,
                 },
-                version: reader.read_i32(&format!("{path}.Version"))?,
+                version: reader.read_i32(&path.field("Version"))?,
                 friendly_name: None,
             },
             -5..=-3 => CustomVersion {
-                key: reader.read_guid(&format!("{path}.Key"))?,
-                version: reader.read_i32(&format!("{path}.Version"))?,
-                friendly_name: Some(reader.read_fstring(&format!("{path}.FriendlyName"))?),
+                key: reader.read_guid(&path.field("Key"))?,
+                version: reader.read_i32(&path.field("Version"))?,
+                friendly_name: Some(reader.read_fstring(&path.field("FriendlyName"))?),
             },
             -9..=-6 => CustomVersion {
-                key: reader.read_guid(&format!("{path}.Key"))?,
-                version: reader.read_i32(&format!("{path}.Version"))?,
+                key: reader.read_guid(&path.field("Key"))?,
+                version: reader.read_i32(&path.field("Version"))?,
                 friendly_name: None,
             },
             _ => {
@@ -907,9 +927,10 @@ fn read_custom_versions(
 }
 
 fn read_table(reader: &mut Reader<'_>, path: &str) -> Result<TableLocation, PackageError> {
+    let root = ErrorPath::Root(path);
     Ok(TableLocation {
-        count: read_non_negative_u32(reader, &format!("{path}.Count"))?,
-        offset: read_offset(reader, &format!("{path}.Offset"))?,
+        count: read_non_negative_u32(reader, &root.field("Count"))?,
+        offset: read_offset(reader, &root.field("Offset"))?,
     })
 }
 
@@ -942,11 +963,12 @@ fn read_soft_object_path_list(
     let capacity =
         reader.checked_vec_capacity::<String>(count, 20, "Summary.SoftObjectPaths.Count")?;
     let mut paths = Vec::with_capacity(capacity);
+    let root = ErrorPath::Root("Summary.SoftObjectPaths");
     for index in 0..count {
-        let entry_path = format!("Summary.SoftObjectPaths[{index}]");
-        let package = reader.read_name_ref(&format!("{entry_path}.PackageName"))?;
-        let asset = reader.read_name_ref(&format!("{entry_path}.AssetName"))?;
-        let sub_path = reader.read_soft_object_subpath(&format!("{entry_path}.SubPath"))?;
+        let entry_path = root.index(index);
+        let package = reader.read_name_ref(&entry_path.field("PackageName"))?;
+        let asset = reader.read_name_ref(&entry_path.field("AssetName"))?;
+        let sub_path = reader.read_soft_object_subpath(&entry_path.field("SubPath"))?;
         let formatted = format_top_level_asset_path(names, package, asset, &sub_path);
         paths.push(sanitize_soft_object_path_table_entry(formatted));
     }
@@ -964,24 +986,20 @@ fn format_top_level_asset_path(
     asset: crate::archive::NameRef,
     sub_path: &str,
 ) -> String {
-    let resolve = |name| match resolve_name_ref(names, name) {
-        Ok(name) if name != "None" => name,
-        _ => String::new(),
+    let resolve = |name| match resolve_name_ref_cow(names, name) {
+        Ok(name) if name.as_ref() != "None" => name,
+        _ => Cow::Borrowed(""),
     };
     let package = resolve(package);
     if package.is_empty() {
         return String::new();
     }
     let asset = resolve(asset);
-    let base = if asset.is_empty() {
-        package
-    } else {
-        format!("{package}.{asset}")
-    };
-    if sub_path.is_empty() {
-        base
-    } else {
-        format!("{base}:{sub_path}")
+    match (asset.is_empty(), sub_path.is_empty()) {
+        (true, true) => package.into_owned(),
+        (false, true) => format!("{package}.{asset}"),
+        (true, false) => format!("{package}:{sub_path}"),
+        (false, false) => format!("{package}.{asset}:{sub_path}"),
     }
 }
 
@@ -1002,8 +1020,13 @@ fn is_plausible_soft_object_path(path: &str) -> bool {
     if !path.starts_with('/') {
         return false;
     }
-    path.chars().all(|ch| {
-        ch == ':' || ch == '.' || ch == '_' || ch == '-' || ch.is_ascii_alphanumeric() || ch == '/'
+    path.bytes().all(|byte| {
+        byte == b':'
+            || byte == b'.'
+            || byte == b'_'
+            || byte == b'-'
+            || byte.is_ascii_alphanumeric()
+            || byte == b'/'
     })
 }
 
@@ -1011,9 +1034,11 @@ fn read_optional_table(
     reader: &mut Reader<'_>,
     path: &str,
 ) -> Result<Option<TableLocation>, PackageError> {
+    let root = ErrorPath::Root(path);
     let count_offset = reader.tell();
-    let count = reader.read_i32(&format!("{path}.Count"))?;
-    let offset = read_offset(reader, &format!("{path}.Offset"))?;
+    let count_path = root.field("Count");
+    let count = reader.read_i32(&count_path)?;
+    let offset = read_offset(reader, &root.field("Offset"))?;
     match count {
         -1 => Ok(None),
         0.. => Ok(Some(TableLocation {
@@ -1023,7 +1048,7 @@ fn read_optional_table(
         _ => Err(PackageError::new(
             PackageErrorKind::MalformedData,
             Some(count_offset),
-            format!("{path}.Count"),
+            count_path.to_string(),
             format!("optional table count must be -1 or non-negative, got {count}"),
         )),
     }
@@ -1044,11 +1069,14 @@ fn read_name_map(
     })?;
     let capacity = reader.checked_vec_capacity::<String>(count, 4, "Names.Count")?;
     let mut names = Vec::with_capacity(capacity);
+    let has_hashes = summary.versions.is_at_least_ue4(UE4_NAME_HASHES_SERIALIZED);
+    let root = ErrorPath::Root("Names");
 
     for index in 0..count {
-        names.push(reader.read_fstring(&format_args!("Names[{index}]"))?);
-        if summary.versions.is_at_least_ue4(UE4_NAME_HASHES_SERIALIZED) {
-            reader.skip(4, &format_args!("Names[{index}].Hashes"))?;
+        let entry = root.index(index);
+        names.push(reader.read_fstring(&entry)?);
+        if has_hashes {
+            reader.skip(4, &entry.field("Hashes"))?;
         }
     }
     Ok(names)
@@ -1070,33 +1098,38 @@ fn read_import_map(
     })?;
     let capacity = reader.checked_vec_capacity::<Import>(count, 28, "Imports.Count")?;
     let mut imports = Vec::with_capacity(capacity);
+    let has_package_name = !summary
+        .versions
+        .package_flags
+        .contains(PackageFlags::FILTER_EDITOR_ONLY)
+        && summary
+            .versions
+            .is_at_least_ue4(UE4_NON_OUTER_PACKAGE_IMPORT);
+    let has_import_optional = summary.versions.is_at_least_ue5(UE5_OPTIONAL_RESOURCES);
+    let root = ErrorPath::Root("Imports");
 
     for index in 0..count {
-        let path = format!("Imports[{index}]");
-        let class_package = reader.read_name_ref(&format!("{path}.ClassPackage"))?;
-        validate_name_ref(names, class_package, &format!("{path}.ClassPackage"))?;
-        let class_name = reader.read_name_ref(&format!("{path}.ClassName"))?;
-        validate_name_ref(names, class_name, &format!("{path}.ClassName"))?;
-        let outer_index = PackageIndex::parse(reader.read_i32(&format!("{path}.OuterIndex"))?);
-        let object_name = reader.read_name_ref(&format!("{path}.ObjectName"))?;
-        validate_name_ref(names, object_name, &format!("{path}.ObjectName"))?;
-        let package_name = (!summary
-            .versions
-            .package_flags
-            .contains(PackageFlags::FILTER_EDITOR_ONLY)
-            && summary
-                .versions
-                .is_at_least_ue4(UE4_NON_OUTER_PACKAGE_IMPORT))
-        .then(|| {
-            let name = reader.read_name_ref(&format!("{path}.PackageName"))?;
-            validate_name_ref(names, name, &format!("{path}.PackageName"))?;
-            Ok::<crate::archive::NameRef, PackageError>(name)
-        })
-        .transpose()?;
-        let import_optional = summary
-            .versions
-            .is_at_least_ue5(UE5_OPTIONAL_RESOURCES)
-            .then(|| read_archive_bool(reader, &format!("{path}.bImportOptional")))
+        let path = root.index(index);
+        let class_package_path = path.field("ClassPackage");
+        let class_package = reader.read_name_ref(&class_package_path)?;
+        validate_name_ref(names, class_package, &class_package_path)?;
+        let class_name_path = path.field("ClassName");
+        let class_name = reader.read_name_ref(&class_name_path)?;
+        validate_name_ref(names, class_name, &class_name_path)?;
+        let outer_index = PackageIndex::parse(reader.read_i32(&path.field("OuterIndex"))?);
+        let object_name_path = path.field("ObjectName");
+        let object_name = reader.read_name_ref(&object_name_path)?;
+        validate_name_ref(names, object_name, &object_name_path)?;
+        let package_name = has_package_name
+            .then(|| {
+                let pkg_path = path.field("PackageName");
+                let name = reader.read_name_ref(&pkg_path)?;
+                validate_name_ref(names, name, &pkg_path)?;
+                Ok::<crate::archive::NameRef, PackageError>(name)
+            })
+            .transpose()?;
+        let import_optional = has_import_optional
+            .then(|| read_archive_bool(reader, &path.field("bImportOptional")))
             .transpose()?;
 
         imports.push(Import {
@@ -1130,85 +1163,74 @@ fn read_export_map(
     })?;
     let capacity = reader.checked_vec_capacity::<Export>(count, 64, "Exports.Count")?;
     let mut exports = Vec::with_capacity(capacity);
+    let versions = &summary.versions;
+    let has_template = versions.is_at_least_ue4(UE4_TEMPLATE_INDEX_IN_COOKED_EXPORTS);
+    let has_package_guid = !versions.is_at_least_ue5(UE5_REMOVE_OBJECT_EXPORT_PACKAGE_GUID);
+    let has_inherited = versions.is_at_least_ue5(UE5_TRACK_OBJECT_EXPORT_IS_INHERITED);
+    let has_not_always_loaded = versions.is_at_least_ue4(UE4_LOAD_FOR_EDITOR_GAME);
+    let has_is_asset = versions.is_at_least_ue4(UE4_COOKED_ASSETS_IN_EDITOR_SUPPORT);
+    let has_public_hash = versions.is_at_least_ue5(UE5_OPTIONAL_RESOURCES);
+    let has_preload_deps = versions.is_at_least_ue4(UE4_PRELOAD_DEPENDENCIES_IN_COOKED_EXPORTS);
+    let has_script_offsets = versions.is_at_least_ue5(UE5_SCRIPT_SERIALIZATION_OFFSET);
+    let file_len_u64 = u64::try_from(file_len).expect("usize always fits in u64");
+    let root = ErrorPath::Root("Exports");
 
     for index in 0..count {
-        let path = format!("Exports[{index}]");
-        let class_index = PackageIndex::parse(reader.read_i32(&format!("{path}.ClassIndex"))?);
-        let super_index = PackageIndex::parse(reader.read_i32(&format!("{path}.SuperIndex"))?);
-        let template_index = summary
-            .versions
-            .is_at_least_ue4(UE4_TEMPLATE_INDEX_IN_COOKED_EXPORTS)
+        let path = root.index(index);
+        let class_index = PackageIndex::parse(reader.read_i32(&path.field("ClassIndex"))?);
+        let super_index = PackageIndex::parse(reader.read_i32(&path.field("SuperIndex"))?);
+        let template_index = has_template
             .then(|| {
                 Ok::<PackageIndex, PackageError>(PackageIndex::parse(
-                    reader.read_i32(&format!("{path}.TemplateIndex"))?,
+                    reader.read_i32(&path.field("TemplateIndex"))?,
                 ))
             })
             .transpose()?;
-        let outer_index = PackageIndex::parse(reader.read_i32(&format!("{path}.OuterIndex"))?);
-        let object_name = reader.read_name_ref(&format!("{path}.ObjectName"))?;
-        validate_name_ref(names, object_name, &format!("{path}.ObjectName"))?;
-        let object_flags = reader.read_u32(&format!("{path}.ObjectFlags"))?;
+        let outer_index = PackageIndex::parse(reader.read_i32(&path.field("OuterIndex"))?);
+        let object_name_path = path.field("ObjectName");
+        let object_name = reader.read_name_ref(&object_name_path)?;
+        validate_name_ref(names, object_name, &object_name_path)?;
+        let object_flags = reader.read_u32(&path.field("ObjectFlags"))?;
         let (serial_size, serial_offset) = read_export_serial_location(reader, summary, &path)?;
-        let forced_export = read_archive_bool(reader, &format!("{path}.bForcedExport"))?;
-        let not_for_client = read_archive_bool(reader, &format!("{path}.bNotForClient"))?;
-        let not_for_server = read_archive_bool(reader, &format!("{path}.bNotForServer"))?;
-        if !summary
-            .versions
-            .is_at_least_ue5(UE5_REMOVE_OBJECT_EXPORT_PACKAGE_GUID)
-        {
-            reader.read_guid(&format!("{path}.PackageGuid"))?;
+        let forced_export = read_archive_bool(reader, &path.field("bForcedExport"))?;
+        let not_for_client = read_archive_bool(reader, &path.field("bNotForClient"))?;
+        let not_for_server = read_archive_bool(reader, &path.field("bNotForServer"))?;
+        if has_package_guid {
+            reader.read_guid(&path.field("PackageGuid"))?;
         }
-        let inherited_instance = summary
-            .versions
-            .is_at_least_ue5(UE5_TRACK_OBJECT_EXPORT_IS_INHERITED)
-            .then(|| read_archive_bool(reader, &format!("{path}.bIsInheritedInstance")))
+        let inherited_instance = has_inherited
+            .then(|| read_archive_bool(reader, &path.field("bIsInheritedInstance")))
             .transpose()?;
-        let package_flags = reader.read_u32(&format!("{path}.PackageFlags"))?;
-        let not_always_loaded_for_editor_game = summary
-            .versions
-            .is_at_least_ue4(UE4_LOAD_FOR_EDITOR_GAME)
-            .then(|| read_archive_bool(reader, &format!("{path}.bNotAlwaysLoadedForEditorGame")))
+        let package_flags = reader.read_u32(&path.field("PackageFlags"))?;
+        let not_always_loaded_for_editor_game = has_not_always_loaded
+            .then(|| read_archive_bool(reader, &path.field("bNotAlwaysLoadedForEditorGame")))
             .transpose()?;
-        let is_asset = summary
-            .versions
-            .is_at_least_ue4(UE4_COOKED_ASSETS_IN_EDITOR_SUPPORT)
-            .then(|| read_archive_bool(reader, &format!("{path}.bIsAsset")))
+        let is_asset = has_is_asset
+            .then(|| read_archive_bool(reader, &path.field("bIsAsset")))
             .transpose()?;
-        let generate_public_hash = summary
-            .versions
-            .is_at_least_ue5(UE5_OPTIONAL_RESOURCES)
-            .then(|| read_archive_bool(reader, &format!("{path}.bGeneratePublicHash")))
+        let generate_public_hash = has_public_hash
+            .then(|| read_archive_bool(reader, &path.field("bGeneratePublicHash")))
             .transpose()?;
-        if summary
-            .versions
-            .is_at_least_ue4(UE4_PRELOAD_DEPENDENCIES_IN_COOKED_EXPORTS)
-        {
-            reader.skip(20, &format!("{path}.PreloadDependencies"))?;
+        if has_preload_deps {
+            reader.skip(20, &path.field("PreloadDependencies"))?;
         }
-        let (script_serialization_start_offset, script_serialization_end_offset) = if summary
-            .versions
-            .is_at_least_ue5(UE5_SCRIPT_SERIALIZATION_OFFSET)
-        {
-            (
-                Some(read_non_negative_u64(
-                    reader,
-                    &format!("{path}.ScriptSerializationStartOffset"),
-                )?),
-                Some(read_non_negative_u64(
-                    reader,
-                    &format!("{path}.ScriptSerializationEndOffset"),
-                )?),
-            )
-        } else {
-            (None, None)
-        };
+        let (script_serialization_start_offset, script_serialization_end_offset) =
+            if has_script_offsets {
+                (
+                    Some(read_non_negative_u64(
+                        reader,
+                        &path.field("ScriptSerializationStartOffset"),
+                    )?),
+                    Some(read_non_negative_u64(
+                        reader,
+                        &path.field("ScriptSerializationEndOffset"),
+                    )?),
+                )
+            } else {
+                (None, None)
+            };
 
-        validate_export_span(
-            serial_offset,
-            serial_size,
-            u64::try_from(file_len).expect("usize always fits in u64"),
-            &path,
-        )?;
+        validate_export_span(serial_offset, serial_size, file_len_u64, &path)?;
 
         exports.push(Export {
             class_index,
@@ -1239,23 +1261,26 @@ fn read_export_map(
 fn read_export_serial_location(
     reader: &mut Reader<'_>,
     summary: &PackageSummary,
-    path: &str,
+    path: &ErrorPath<'_>,
 ) -> Result<(u64, FileOffset), PackageError> {
     if summary
         .versions
         .is_at_least_ue4(UE4_64BIT_EXPORTMAP_SERIALSIZES)
     {
-        let serial_size = read_non_negative_u64(reader, &format!("{path}.SerialSize"))?;
-        let serial_offset = read_non_negative_u64(reader, &format!("{path}.SerialOffset"))?;
+        let serial_size = read_non_negative_u64(reader, &path.field("SerialSize"))?;
+        let serial_offset = read_non_negative_u64(reader, &path.field("SerialOffset"))?;
         Ok((serial_size, FileOffset(serial_offset)))
     } else {
-        let serial_size = read_non_negative_u32(reader, &format!("{path}.SerialSize"))?;
-        let serial_offset = read_non_negative_u32(reader, &format!("{path}.SerialOffset"))?;
+        let serial_size = read_non_negative_u32(reader, &path.field("SerialSize"))?;
+        let serial_offset = read_non_negative_u32(reader, &path.field("SerialOffset"))?;
         Ok((u64::from(serial_size), FileOffset(u64::from(serial_offset))))
     }
 }
 
-fn read_archive_bool(reader: &mut Reader<'_>, path: &str) -> Result<bool, PackageError> {
+fn read_archive_bool(
+    reader: &mut Reader<'_>,
+    path: &(impl fmt::Display + ?Sized),
+) -> Result<bool, PackageError> {
     let offset = reader.tell();
     match reader.read_u32(path)? {
         0 => Ok(false),
@@ -1263,42 +1288,51 @@ fn read_archive_bool(reader: &mut Reader<'_>, path: &str) -> Result<bool, Packag
         value => Err(PackageError::new(
             PackageErrorKind::MalformedData,
             Some(offset),
-            path,
+            path.to_string(),
             format!("serialized bool must be 0 or 1, got {value}"),
         )),
     }
 }
 
+#[inline]
 fn validate_name_ref(
     names: &[String],
     name: crate::archive::NameRef,
-    path: &str,
+    path: &(impl fmt::Display + ?Sized),
 ) -> Result<(), PackageError> {
-    if usize::try_from(name.index().get())
-        .ok()
-        .is_some_and(|index| index < names.len())
-    {
+    if (name.index().get() as usize) < names.len() {
         Ok(())
     } else {
-        Err(PackageError::new(
-            PackageErrorKind::MalformedData,
-            None,
-            path,
-            format!("name index {} is outside name map", name.index().get()),
-        ))
+        Err(invalid_name_ref_error(name, path))
     }
 }
 
-fn resolve_name_ref(
-    names: &[String],
+#[cold]
+#[inline(never)]
+fn invalid_name_ref_error(
     name: crate::archive::NameRef,
-) -> Result<String, PackageError> {
-    validate_name_ref(names, name, "NameRef")?;
-    let base = &names[usize::try_from(name.index().get()).expect("u32 fits in usize")];
+    path: &(impl fmt::Display + ?Sized),
+) -> PackageError {
+    PackageError::new(
+        PackageErrorKind::MalformedData,
+        None,
+        path.to_string(),
+        format!("name index {} is outside name map", name.index().get()),
+    )
+}
+
+#[inline]
+fn resolve_name_ref_cow<'a>(
+    names: &'a [String],
+    name: crate::archive::NameRef,
+) -> Result<Cow<'a, str>, PackageError> {
+    let Some(base) = names.get(name.index().get() as usize) else {
+        return Err(invalid_name_ref_error(name, "NameRef"));
+    };
     if name.number() == 0 {
-        Ok(base.clone())
+        Ok(Cow::Borrowed(base.as_str()))
     } else {
-        Ok(format!("{}_{}", base, name.number() - 1))
+        Ok(Cow::Owned(format!("{}_{}", base, name.number() - 1)))
     }
 }
 
@@ -1306,8 +1340,8 @@ fn resolve_import_class_path(
     import: &Import,
     names: &[String],
 ) -> Result<ObjectPath, PackageError> {
-    let package = resolve_name_ref(names, import.class_package)?;
-    let class = resolve_name_ref(names, import.class_name)?;
+    let package = resolve_name_ref_cow(names, import.class_package)?;
+    let class = resolve_name_ref_cow(names, import.class_name)?;
     Ok(normalize_object_path(ObjectPath(format!(
         "/{package}.{class}"
     ))))
@@ -1337,7 +1371,8 @@ fn resolve_index_path(
         imports,
         exports,
         path,
-        seen: BTreeSet::new(),
+        seen: [PackageIndex::Null; MAX_OBJECT_PATH_DEPTH + 1],
+        seen_len: 0,
     }
     .resolve(index, 0)
 }
@@ -1348,10 +1383,20 @@ struct IndexPathResolver<'a> {
     imports: &'a [Import],
     exports: &'a [Export],
     path: &'a str,
-    seen: BTreeSet<PackageIndex>,
+    seen: [PackageIndex; MAX_OBJECT_PATH_DEPTH + 1],
+    seen_len: usize,
 }
 
 impl IndexPathResolver<'_> {
+    fn mark_seen(&mut self, index: PackageIndex) -> bool {
+        if self.seen[..self.seen_len].contains(&index) {
+            return false;
+        }
+        self.seen[self.seen_len] = index;
+        self.seen_len += 1;
+        true
+    }
+
     fn resolve(&mut self, index: PackageIndex, depth: usize) -> Result<ObjectPath, PackageError> {
         if depth > MAX_OBJECT_PATH_DEPTH {
             return Err(PackageError::new(
@@ -1374,7 +1419,7 @@ impl IndexPathResolver<'_> {
         import_index: u32,
         depth: usize,
     ) -> Result<ObjectPath, PackageError> {
-        if !self.seen.insert(index) {
+        if !self.mark_seen(index) {
             return Err(PackageError::new(
                 PackageErrorKind::MalformedData,
                 None,
@@ -1393,17 +1438,17 @@ impl IndexPathResolver<'_> {
                     format!("import index {import_index} is outside import map"),
                 )
             })?;
-        let object_name = resolve_name_ref(self.names, import.object_name)?;
+        let object_name = resolve_name_ref_cow(self.names, import.object_name)?;
         match import.outer_index {
             PackageIndex::Null => {
-                if object_name == "None" {
+                if object_name.as_ref() == "None" {
                     return Ok(ObjectPath(String::new()));
                 }
                 if let Some(package_name_ref) = import.package_name {
-                    let package = resolve_name_ref(self.names, package_name_ref)?;
+                    let package = resolve_name_ref_cow(self.names, package_name_ref)?;
                     Ok(ObjectPath(format!("/{package}.{object_name}")))
                 } else if object_name.starts_with('/') {
-                    Ok(ObjectPath(object_name))
+                    Ok(ObjectPath(object_name.into_owned()))
                 } else {
                     Ok(ObjectPath(format!("/{object_name}")))
                 }
@@ -1411,7 +1456,7 @@ impl IndexPathResolver<'_> {
             outer => {
                 let outer = self.resolve(outer, depth + 1)?;
                 if outer.as_str().is_empty() || outer.as_str() == "/None" {
-                    Ok(ObjectPath(object_name))
+                    Ok(ObjectPath(object_name.into_owned()))
                 } else {
                     Ok(ObjectPath(format!("{outer}.{object_name}")))
                 }
@@ -1425,7 +1470,7 @@ impl IndexPathResolver<'_> {
         export_index: u32,
         depth: usize,
     ) -> Result<ObjectPath, PackageError> {
-        if !self.seen.insert(index) {
+        if !self.mark_seen(index) {
             return Err(PackageError::new(
                 PackageErrorKind::MalformedData,
                 None,
@@ -1444,7 +1489,7 @@ impl IndexPathResolver<'_> {
                     format!("export index {export_index} is outside export map"),
                 )
             })?;
-        let object_name = resolve_name_ref(self.names, export.object_name)?;
+        let object_name = resolve_name_ref_cow(self.names, export.object_name)?;
         match export.outer_index {
             PackageIndex::Null => Ok(ObjectPath(format!("{}.{object_name}", self.package_name))),
             outer => {
@@ -1459,7 +1504,7 @@ fn validate_export_span(
     serial_offset: FileOffset,
     serial_size: u64,
     file_len: u64,
-    path: &str,
+    path: &ErrorPath<'_>,
 ) -> Result<(), PackageError> {
     let end = serial_offset
         .get()
@@ -1468,7 +1513,7 @@ fn validate_export_span(
             PackageError::new(
                 PackageErrorKind::MalformedData,
                 Some(serial_offset.get()),
-                format!("{path}.SerialOffset"),
+                path.field("SerialOffset").to_string(),
                 format!(
                     "serial size {serial_size} overflows offset {}",
                     serial_offset.get()
@@ -1479,21 +1524,24 @@ fn validate_export_span(
         return Err(PackageError::new(
             PackageErrorKind::MalformedData,
             Some(serial_offset.get()),
-            format!("{path}.SerialOffset"),
+            path.field("SerialOffset").to_string(),
             format!("export span ends at {end}, outside file length {file_len}"),
         ));
     }
     Ok(())
 }
 
-fn read_offset(reader: &mut Reader<'_>, path: &str) -> Result<FileOffset, PackageError> {
+fn read_offset(
+    reader: &mut Reader<'_>,
+    path: &(impl fmt::Display + ?Sized),
+) -> Result<FileOffset, PackageError> {
     let offset = reader.tell();
     let value = reader.read_i32(path)?;
     if value < 0 {
         return Err(PackageError::new(
             PackageErrorKind::MalformedData,
             Some(offset),
-            path,
+            path.to_string(),
             format!("offset must be non-negative, got {value}"),
         ));
     }
@@ -1504,7 +1552,7 @@ fn read_offset(reader: &mut Reader<'_>, path: &str) -> Result<FileOffset, Packag
 
 fn read_optional_i32_offset(
     reader: &mut Reader<'_>,
-    path: &str,
+    path: &(impl fmt::Display + ?Sized),
 ) -> Result<Option<FileOffset>, PackageError> {
     let offset = reader.tell();
     let value = reader.read_i32(path)?;
@@ -1516,7 +1564,7 @@ fn read_optional_i32_offset(
         _ => Err(PackageError::new(
             PackageErrorKind::MalformedData,
             Some(offset),
-            path,
+            path.to_string(),
             format!("optional offset must be -1 or non-negative, got {value}"),
         )),
     }
@@ -1524,7 +1572,7 @@ fn read_optional_i32_offset(
 
 fn read_optional_offset(
     reader: &mut Reader<'_>,
-    path: &str,
+    path: &(impl fmt::Display + ?Sized),
 ) -> Result<Option<FileOffset>, PackageError> {
     let offset = reader.tell();
     let value = reader.read_i64(path)?;
@@ -1536,56 +1584,66 @@ fn read_optional_offset(
         _ => Err(PackageError::new(
             PackageErrorKind::MalformedData,
             Some(offset),
-            path,
+            path.to_string(),
             format!("optional offset must be -1 or non-negative, got {value}"),
         )),
     }
 }
 
-fn read_non_negative_u32(reader: &mut Reader<'_>, path: &str) -> Result<u32, PackageError> {
+fn read_non_negative_u32(
+    reader: &mut Reader<'_>,
+    path: &(impl fmt::Display + ?Sized),
+) -> Result<u32, PackageError> {
     let offset = reader.tell();
     let value = reader.read_i32(path)?;
     u32::try_from(value).map_err(|_| {
         PackageError::new(
             PackageErrorKind::MalformedData,
             Some(offset),
-            path,
+            path.to_string(),
             format!("value must be non-negative, got {value}"),
         )
     })
 }
 
-fn checked_non_negative_i32(value: i32, path: &str) -> Result<u32, PackageError> {
+fn checked_non_negative_i32(
+    value: i32,
+    path: &(impl fmt::Display + ?Sized),
+) -> Result<u32, PackageError> {
     u32::try_from(value).map_err(|_| {
         PackageError::new(
             PackageErrorKind::MalformedData,
             None,
-            path,
+            path.to_string(),
             format!("value must be non-negative, got {value}"),
         )
     })
 }
 
-fn read_non_negative_u64(reader: &mut Reader<'_>, path: &str) -> Result<u64, PackageError> {
+fn read_non_negative_u64(
+    reader: &mut Reader<'_>,
+    path: &(impl fmt::Display + ?Sized),
+) -> Result<u64, PackageError> {
     let offset = reader.tell();
     let value = reader.read_i64(path)?;
     u64::try_from(value).map_err(|_| {
         PackageError::new(
             PackageErrorKind::MalformedData,
             Some(offset),
-            path,
+            path.to_string(),
             format!("value must be non-negative, got {value}"),
         )
     })
 }
 
 fn read_engine_version(reader: &mut Reader<'_>, path: &str) -> Result<EngineVersion, PackageError> {
+    let root = ErrorPath::Root(path);
     Ok(EngineVersion {
-        major: reader.read_u16(&format!("{path}.Major"))?,
-        minor: reader.read_u16(&format!("{path}.Minor"))?,
-        patch: reader.read_u16(&format!("{path}.Patch"))?,
-        changelist: reader.read_u32(&format!("{path}.Changelist"))?,
-        branch: reader.read_fstring(&format!("{path}.Branch"))?,
+        major: reader.read_u16(&root.field("Major"))?,
+        minor: reader.read_u16(&root.field("Minor"))?,
+        patch: reader.read_u16(&root.field("Patch"))?,
+        changelist: reader.read_u32(&root.field("Changelist"))?,
+        branch: reader.read_fstring(&root.field("Branch"))?,
     })
 }
 
@@ -2007,18 +2065,24 @@ mod tests {
     #[test]
     fn rejects_export_spans_past_eof_and_integer_overflow() {
         let past_eof =
-            validate_export_span(FileOffset(90), 11, 100, "Exports[0]").expect_err("span past EOF");
+            validate_export_span(FileOffset(90), 11, 100, &ErrorPath::Root("Exports[0]"))
+                .expect_err("span past EOF");
         assert_eq!(past_eof.kind(), PackageErrorKind::MalformedData);
         assert_eq!(past_eof.path(), "Exports[0].SerialOffset");
         assert!(past_eof.detail().contains("outside file length"));
 
-        let overflow = validate_export_span(FileOffset(u64::MAX), 1, u64::MAX, "Exports[1]")
-            .expect_err("span overflow");
+        let overflow = validate_export_span(
+            FileOffset(u64::MAX),
+            1,
+            u64::MAX,
+            &ErrorPath::Root("Exports[1]"),
+        )
+        .expect_err("span overflow");
         assert_eq!(overflow.kind(), PackageErrorKind::MalformedData);
         assert_eq!(overflow.path(), "Exports[1].SerialOffset");
         assert!(overflow.detail().contains("overflows"));
 
-        validate_export_span(FileOffset(90), 10, 100, "Exports[2]")
+        validate_export_span(FileOffset(90), 10, 100, &ErrorPath::Root("Exports[2]"))
             .expect("span ending at EOF is valid");
     }
 

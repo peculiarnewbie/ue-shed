@@ -132,6 +132,35 @@ export const observatoryMetrics = {
 	sequenceGaps: observatorySequenceGaps
 };
 
+const uassetOperationDuration = Metric.histogram("ue_shed_uasset_operation_duration_ms", {
+	boundaries: [0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1_000, 5_000, 30_000],
+	description: "Saved-asset parse and catalog operation duration in milliseconds"
+});
+const uassetOperations = Metric.counter("ue_shed_uasset_operation_total", {
+	description: "Completed saved-asset parse and catalog operations",
+	incremental: true
+});
+const uassetOperationErrors = Metric.counter("ue_shed_uasset_operation_error_total", {
+	description: "Failed saved-asset parse and catalog operations",
+	incremental: true
+});
+const uassetDecodeErrors = Metric.counter("ue_shed_uasset_decode_error_total", {
+	description: "Per-export decode errors reported in partial saved-asset results",
+	incremental: true
+});
+const uassetPayloadBytes = Metric.counter("ue_shed_uasset_payload_bytes_total", {
+	description: "Saved-asset reader payload bytes processed",
+	incremental: true
+});
+
+export const uassetMetrics = {
+	decodeErrors: uassetDecodeErrors,
+	duration: uassetOperationDuration,
+	errors: uassetOperationErrors,
+	operations: uassetOperations,
+	payloadBytes: uassetPayloadBytes
+};
+
 export const operationMetrics = {
 	errors: operationErrors,
 	latency: operationLatency,
@@ -212,6 +241,51 @@ export function recordObservatoryCadence(input: {
 		updates.push(Metric.update(observatoryPresentationHz, Math.max(0, input.presentationHz)));
 	}
 	return updates.length === 0 ? Effect.void : Effect.all(updates).pipe(Effect.asVoid);
+}
+
+export type UassetOperationKind = "authoring" | "catalog" | "discovery" | "inspect";
+export type UassetOperationOutcome = "error" | "ok" | "partial";
+
+export function recordUassetOperation(input: {
+	readonly decodeErrors?: number;
+	readonly durationMs: number;
+	readonly operation: UassetOperationKind;
+	readonly outcome: UassetOperationOutcome;
+	readonly payloadBytes?: number;
+}): Effect.Effect<void> {
+	const attrs = { operation: input.operation, outcome: input.outcome };
+	const updates: Array<Effect.Effect<void>> = [
+		Metric.update(Metric.withAttributes(uassetOperations, attrs), 1),
+		Metric.update(
+			Metric.withAttributes(uassetOperationDuration, attrs),
+			Math.max(0, input.durationMs)
+		)
+	];
+	if (input.outcome === "error") {
+		updates.push(
+			Metric.update(
+				Metric.withAttributes(uassetOperationErrors, { operation: input.operation }),
+				1
+			)
+		);
+	}
+	if (input.payloadBytes !== undefined && input.payloadBytes > 0) {
+		updates.push(
+			Metric.update(
+				Metric.withAttributes(uassetPayloadBytes, { operation: input.operation }),
+				input.payloadBytes
+			)
+		);
+	}
+	if (input.decodeErrors !== undefined && input.decodeErrors > 0) {
+		updates.push(
+			Metric.update(
+				Metric.withAttributes(uassetDecodeErrors, { operation: input.operation }),
+				input.decodeErrors
+			)
+		);
+	}
+	return Effect.all(updates).pipe(Effect.asVoid);
 }
 
 export function observeOperation<A, E, R>(

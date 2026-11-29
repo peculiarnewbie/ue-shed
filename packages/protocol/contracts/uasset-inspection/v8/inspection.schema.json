@@ -1,0 +1,1314 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"$defs": {
+		"SafeCount": {
+			"type": "integer",
+			"allOf": [
+				{
+					"minimum": 0,
+					"maximum": 9007199254740991
+				}
+			]
+		},
+		"Uint32": {
+			"type": "integer",
+			"allOf": [
+				{
+					"minimum": 0,
+					"maximum": 4294967295
+				}
+			]
+		},
+		"Int32": {
+			"type": "integer",
+			"allOf": [
+				{
+					"minimum": -2147483648,
+					"maximum": 2147483647
+				}
+			]
+		},
+		"SignedDecimal": {
+			"type": "string",
+			"allOf": [
+				{
+					"pattern": "^(?:0|-?[1-9][0-9]{0,18})$"
+				}
+			]
+		},
+		"UnsignedDecimal": {
+			"type": "string",
+			"allOf": [
+				{
+					"pattern": "^(?:0|[1-9][0-9]{0,19})$"
+				}
+			]
+		},
+		"InspectionFloat": {
+			"anyOf": [
+				{
+					"type": "number",
+					"allOf": [
+						{ "minimum": -1.7976931348623157e308, "maximum": 1.7976931348623157e308 }
+					]
+				},
+				{
+					"type": "string",
+					"enum": ["nan", "infinity", "-infinity"]
+				}
+			]
+		},
+		"SavedPropertyValues": {
+			"type": "array",
+			"items": {
+				"$ref": "#/$defs/SavedPropertyValue"
+			}
+		},
+		"SavedPropertyValue": {
+			"anyOf": [
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["bool"]
+						},
+						"value": {
+							"type": "boolean"
+						}
+					},
+					"required": ["value_kind", "value"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["int"]
+						},
+						"value": {
+							"$ref": "#/$defs/SignedDecimal"
+						}
+					},
+					"required": ["value_kind", "value"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["uint"]
+						},
+						"value": {
+							"$ref": "#/$defs/UnsignedDecimal"
+						}
+					},
+					"required": ["value_kind", "value"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["float", "double"]
+						},
+						"value": {
+							"$ref": "#/$defs/InspectionFloat"
+						}
+					},
+					"required": ["value_kind", "value"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["name", "enum", "string", "guid", "soft_object_path"]
+						},
+						"value": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "value"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["text"]
+						},
+						"value": {
+							"type": "string"
+						},
+						"history": {
+							"type": "string",
+							"enum": ["none"]
+						}
+					},
+					"required": ["value_kind", "value", "history"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["text"]
+						},
+						"value": {
+							"type": "string"
+						},
+						"history": {
+							"type": "string",
+							"enum": ["base"]
+						},
+						"namespace": {
+							"type": "string"
+						},
+						"key": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "value", "history", "namespace", "key"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["object_ref"]
+						},
+						"value": {
+							"anyOf": [
+								{
+									"type": "string"
+								},
+								{
+									"type": "null"
+								}
+							]
+						}
+					},
+					"required": ["value_kind", "value"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"row_name": {
+							"type": "string"
+						},
+						"table_object_path": {
+							"anyOf": [
+								{
+									"type": "string"
+								},
+								{
+									"type": "null"
+								}
+							]
+						},
+						"value_kind": {
+							"type": "string",
+							"enum": ["data_table_row_handle"]
+						}
+					},
+					"required": ["row_name", "table_object_path", "value_kind"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["vector"]
+						},
+						"x": {
+							"$ref": "#/$defs/InspectionFloat"
+						},
+						"y": {
+							"$ref": "#/$defs/InspectionFloat"
+						},
+						"z": {
+							"$ref": "#/$defs/InspectionFloat"
+						}
+					},
+					"required": ["value_kind", "x", "y", "z"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["int_point"]
+						},
+						"x": {
+							"$ref": "#/$defs/Int32"
+						},
+						"y": {
+							"$ref": "#/$defs/Int32"
+						}
+					},
+					"required": ["value_kind", "x", "y"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["array", "set"]
+						},
+						"values": {
+							"$ref": "#/$defs/SavedPropertyValues"
+						}
+					},
+					"required": ["value_kind", "values"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["map"]
+						},
+						"entries": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"properties": {
+									"key": {
+										"$ref": "#/$defs/SavedPropertyValue"
+									},
+									"value": {
+										"$ref": "#/$defs/SavedPropertyValue"
+									}
+								},
+								"required": ["key", "value"],
+								"additionalProperties": false
+							}
+						}
+					},
+					"required": ["value_kind", "entries"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["struct"]
+						},
+						"properties": {
+							"type": "array",
+							"items": {
+								"$ref": "#/$defs/SavedProperty"
+							}
+						}
+					},
+					"required": ["value_kind", "properties"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["raw"]
+						},
+						"reason": {
+							"type": "string"
+						},
+						"size": {
+							"$ref": "#/$defs/SafeCount"
+						}
+					},
+					"required": ["value_kind", "reason", "size"],
+					"additionalProperties": false
+				}
+			]
+		},
+		"SavedProperty": {
+			"anyOf": [
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["bool"]
+						},
+						"value": {
+							"type": "boolean"
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "value", "name", "type"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["int"]
+						},
+						"value": {
+							"$ref": "#/$defs/SignedDecimal"
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "value", "name", "type"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["uint"]
+						},
+						"value": {
+							"$ref": "#/$defs/UnsignedDecimal"
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "value", "name", "type"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["float", "double"]
+						},
+						"value": {
+							"$ref": "#/$defs/InspectionFloat"
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "value", "name", "type"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["name", "enum", "string", "guid", "soft_object_path"]
+						},
+						"value": {
+							"type": "string"
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "value", "name", "type"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["text"]
+						},
+						"value": {
+							"type": "string"
+						},
+						"history": {
+							"type": "string",
+							"enum": ["none"]
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "value", "history", "name", "type"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["text"]
+						},
+						"value": {
+							"type": "string"
+						},
+						"history": {
+							"type": "string",
+							"enum": ["base"]
+						},
+						"namespace": {
+							"type": "string"
+						},
+						"key": {
+							"type": "string"
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": [
+						"value_kind",
+						"value",
+						"history",
+						"namespace",
+						"key",
+						"name",
+						"type"
+					],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["object_ref"]
+						},
+						"value": {
+							"anyOf": [
+								{
+									"type": "string"
+								},
+								{
+									"type": "null"
+								}
+							]
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "value", "name", "type"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"row_name": {
+							"type": "string"
+						},
+						"table_object_path": {
+							"anyOf": [
+								{
+									"type": "string"
+								},
+								{
+									"type": "null"
+								}
+							]
+						},
+						"value_kind": {
+							"type": "string",
+							"enum": ["data_table_row_handle"]
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["row_name", "table_object_path", "value_kind", "name", "type"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["vector"]
+						},
+						"x": {
+							"$ref": "#/$defs/InspectionFloat"
+						},
+						"y": {
+							"$ref": "#/$defs/InspectionFloat"
+						},
+						"z": {
+							"$ref": "#/$defs/InspectionFloat"
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "x", "y", "z", "name", "type"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["int_point"]
+						},
+						"x": {
+							"$ref": "#/$defs/Int32"
+						},
+						"y": {
+							"$ref": "#/$defs/Int32"
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "x", "y", "name", "type"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["array", "set"]
+						},
+						"values": {
+							"$ref": "#/$defs/SavedPropertyValues"
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "values", "name", "type"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["map"]
+						},
+						"entries": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"properties": {
+									"key": {
+										"$ref": "#/$defs/SavedPropertyValue"
+									},
+									"value": {
+										"$ref": "#/$defs/SavedPropertyValue"
+									}
+								},
+								"required": ["key", "value"],
+								"additionalProperties": false
+							}
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "entries", "name", "type"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["struct"]
+						},
+						"properties": {
+							"type": "array",
+							"items": {
+								"$ref": "#/$defs/SavedProperty"
+							}
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "properties", "name", "type"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"value_kind": {
+							"type": "string",
+							"enum": ["raw"]
+						},
+						"reason": {
+							"type": "string"
+						},
+						"size": {
+							"$ref": "#/$defs/SafeCount"
+						},
+						"name": {
+							"type": "string"
+						},
+						"type": {
+							"type": "string"
+						}
+					},
+					"required": ["value_kind", "reason", "size", "name", "type"],
+					"additionalProperties": false
+				}
+			]
+		},
+		"InspectedAsset": {
+			"anyOf": [
+				{
+					"type": "object",
+					"properties": {
+						"kind": {
+							"type": "string",
+							"enum": ["DataTable", "CompositeDataTable"]
+						},
+						"object_path": {
+							"type": "string"
+						},
+						"row_struct": {
+							"type": "string"
+						},
+						"parent_tables": {
+							"type": "array",
+							"items": {
+								"type": "string"
+							}
+						},
+						"row_count": {
+							"$ref": "#/$defs/SafeCount"
+						},
+						"rows": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"properties": {
+									"name": {
+										"type": "string"
+									},
+									"properties": {
+										"type": "array",
+										"items": {
+											"$ref": "#/$defs/SavedProperty"
+										}
+									}
+								},
+								"required": ["name", "properties"],
+								"additionalProperties": false
+							}
+						}
+					},
+					"required": ["kind", "object_path", "parent_tables", "row_count", "rows"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"kind": {
+							"type": "string",
+							"enum": ["CurveTable"]
+						},
+						"object_path": {
+							"type": "string"
+						},
+						"class_path": {
+							"type": "string"
+						},
+						"properties": {
+							"type": "array",
+							"items": {
+								"$ref": "#/$defs/SavedProperty"
+							}
+						},
+						"row_count": {
+							"$ref": "#/$defs/SafeCount"
+						},
+						"curve_rows": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"properties": {
+									"name": {
+										"type": "string"
+									},
+									"keys": {
+										"type": "array",
+										"items": {
+											"type": "object",
+											"properties": {
+												"time": {
+													"$ref": "#/$defs/InspectionFloat"
+												},
+												"value": {
+													"$ref": "#/$defs/InspectionFloat"
+												}
+											},
+											"required": ["time", "value"],
+											"additionalProperties": false
+										}
+									}
+								},
+								"required": ["name", "keys"],
+								"additionalProperties": false
+							}
+						}
+					},
+					"required": [
+						"kind",
+						"object_path",
+						"class_path",
+						"properties",
+						"row_count",
+						"curve_rows"
+					],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"kind": {
+							"type": "string",
+							"enum": ["StringTable"]
+						},
+						"object_path": {
+							"type": "string"
+						},
+						"class_path": {
+							"type": "string"
+						},
+						"string_table_namespace": {
+							"type": "string"
+						},
+						"string_table_entries": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"properties": {
+									"key": {
+										"type": "string"
+									},
+									"source": {
+										"type": "string"
+									}
+								},
+								"required": ["key", "source"],
+								"additionalProperties": false
+							}
+						}
+					},
+					"required": [
+						"kind",
+						"object_path",
+						"class_path",
+						"string_table_namespace",
+						"string_table_entries"
+					],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"kind": {
+							"type": "string",
+							"enum": ["DataAsset", "PrimaryDataAsset"]
+						},
+						"object_path": {
+							"type": "string"
+						},
+						"class_path": {
+							"type": "string"
+						},
+						"object_guid": {
+							"type": "string"
+						},
+						"properties": {
+							"type": "array",
+							"items": {
+								"$ref": "#/$defs/SavedProperty"
+							}
+						}
+					},
+					"required": ["kind", "object_path", "class_path", "properties"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"kind": {
+							"type": "string",
+							"enum": ["UObject"]
+						},
+						"object_path": {
+							"type": "string"
+						},
+						"class_path": {
+							"type": "string"
+						},
+						"object_guid": {
+							"type": "string"
+						},
+						"properties": {
+							"type": "array",
+							"items": {
+								"$ref": "#/$defs/SavedProperty"
+							}
+						},
+						"tail_bytes": {
+							"$ref": "#/$defs/SafeCount"
+						}
+					},
+					"required": ["kind", "object_path", "class_path", "properties", "tail_bytes"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"kind": {
+							"type": "string",
+							"enum": ["Skeleton"]
+						},
+						"object_path": {
+							"type": "string"
+						},
+						"class_path": {
+							"type": "string"
+						},
+						"object_guid": {
+							"type": "string"
+						},
+						"properties": {
+							"type": "array",
+							"items": {
+								"$ref": "#/$defs/SavedProperty"
+							}
+						},
+						"bones": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"properties": {
+									"name": {
+										"type": "string"
+									},
+									"parent_index": {
+										"$ref": "#/$defs/Int32"
+									}
+								},
+								"required": ["name", "parent_index"],
+								"additionalProperties": false
+							}
+						}
+					},
+					"required": ["kind", "object_path", "class_path", "properties", "bones"],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"kind": {
+							"type": "string",
+							"enum": ["Enum"]
+						},
+						"object_path": {
+							"type": "string"
+						},
+						"class_path": {
+							"type": "string"
+						},
+						"enum_cpp_form": {
+							"type": "string",
+							"enum": ["Regular", "Namespaced", "EnumClass"]
+						},
+						"enum_entries": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"properties": {
+									"name": {
+										"type": "string"
+									},
+									"value": {
+										"$ref": "#/$defs/SignedDecimal"
+									},
+									"display_name": {
+										"type": "string"
+									}
+								},
+								"required": ["name", "value"],
+								"additionalProperties": false
+							}
+						}
+					},
+					"required": [
+						"kind",
+						"object_path",
+						"class_path",
+						"enum_cpp_form",
+						"enum_entries"
+					],
+					"additionalProperties": false
+				},
+				{
+					"type": "object",
+					"properties": {
+						"kind": {
+							"type": "string",
+							"enum": ["Struct"]
+						},
+						"object_path": {
+							"type": "string"
+						},
+						"class_path": {
+							"type": "string"
+						},
+						"struct_flags": {
+							"$ref": "#/$defs/Uint32"
+						},
+						"struct_fields": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"properties": {
+									"name": {
+										"type": "string"
+									},
+									"type": {
+										"type": "string"
+									},
+									"referenced_path": {
+										"type": "string"
+									},
+									"display_name": {
+										"type": "string"
+									}
+								},
+								"required": ["name", "type"],
+								"additionalProperties": false
+							}
+						},
+						"properties": {
+							"type": "array",
+							"items": {
+								"$ref": "#/$defs/SavedProperty"
+							}
+						}
+					},
+					"required": [
+						"kind",
+						"object_path",
+						"class_path",
+						"struct_flags",
+						"struct_fields",
+						"properties"
+					],
+					"additionalProperties": false
+				}
+			]
+		},
+		"InspectionPackage": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"version": {
+					"type": "object",
+					"properties": {
+						"legacy_file": {
+							"$ref": "#/$defs/Int32"
+						},
+						"legacy_ue3": {
+							"anyOf": [
+								{
+									"$ref": "#/$defs/Int32"
+								},
+								{
+									"type": "null"
+								}
+							]
+						},
+						"ue4": {
+							"$ref": "#/$defs/Int32"
+						},
+						"ue5": {
+							"$ref": "#/$defs/Int32"
+						},
+						"licensee": {
+							"$ref": "#/$defs/Int32"
+						}
+					},
+					"required": ["legacy_file", "legacy_ue3", "ue4", "ue5", "licensee"],
+					"additionalProperties": false
+				},
+				"package_flags": {
+					"$ref": "#/$defs/Uint32"
+				},
+				"summary_size": {
+					"$ref": "#/$defs/SafeCount"
+				},
+				"total_header_size": {
+					"$ref": "#/$defs/Uint32"
+				},
+				"names": {
+					"$ref": "#/$defs/PackageTable"
+				},
+				"soft_object_paths": {
+					"type": "object",
+					"properties": {
+						"count": {
+							"$ref": "#/$defs/Uint32"
+						},
+						"offset": {
+							"$ref": "#/$defs/SafeCount"
+						},
+						"parsed_count": {
+							"$ref": "#/$defs/SafeCount"
+						}
+					},
+					"required": ["count", "offset", "parsed_count"],
+					"additionalProperties": false
+				},
+				"imports": {
+					"$ref": "#/$defs/PackageTable"
+				},
+				"exports": {
+					"$ref": "#/$defs/PackageTable"
+				}
+			},
+			"required": [
+				"name",
+				"version",
+				"package_flags",
+				"summary_size",
+				"total_header_size",
+				"names",
+				"imports",
+				"exports"
+			],
+			"additionalProperties": false
+		},
+		"PackageTable": {
+			"type": "object",
+			"properties": {
+				"count": {
+					"$ref": "#/$defs/Uint32"
+				},
+				"offset": {
+					"$ref": "#/$defs/SafeCount"
+				}
+			},
+			"required": ["count", "offset"],
+			"additionalProperties": false
+		},
+		"SavedAssetDecodeError": {
+			"type": "object",
+			"properties": {
+				"object_path": {
+					"type": "string"
+				},
+				"class_path": {
+					"type": "string"
+				},
+				"kind": {
+					"type": "string",
+					"enum": [
+						"malformed_data",
+						"resource_limit",
+						"unsupported_format",
+						"unsupported_version",
+						"unsupported_capability"
+					]
+				},
+				"message": {
+					"type": "string"
+				}
+			},
+			"required": ["object_path", "kind", "message"],
+			"additionalProperties": false
+		}
+	},
+	"anyOf": [
+		{
+			"type": "object",
+			"properties": {
+				"schema_version": {
+					"type": "number",
+					"enum": [8]
+				},
+				"path": {
+					"type": "string"
+				},
+				"package": {
+					"$ref": "#/$defs/InspectionPackage"
+				},
+				"assets": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/InspectedAsset"
+					}
+				},
+				"status": {
+					"type": "string",
+					"enum": ["ok"]
+				},
+				"decode_errors": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/SavedAssetDecodeError"
+					},
+					"allOf": [
+						{
+							"maxItems": 0
+						}
+					]
+				}
+			},
+			"required": ["schema_version", "path", "package", "assets", "status", "decode_errors"],
+			"additionalProperties": false
+		},
+		{
+			"type": "object",
+			"properties": {
+				"schema_version": {
+					"type": "number",
+					"enum": [8]
+				},
+				"path": {
+					"type": "string"
+				},
+				"package": {
+					"$ref": "#/$defs/InspectionPackage"
+				},
+				"assets": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/InspectedAsset"
+					}
+				},
+				"status": {
+					"type": "string",
+					"enum": ["partial"]
+				},
+				"decode_errors": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/SavedAssetDecodeError"
+					},
+					"allOf": [
+						{
+							"minItems": 1
+						}
+					]
+				}
+			},
+			"required": ["schema_version", "path", "package", "assets", "status", "decode_errors"],
+			"additionalProperties": false
+		},
+		{
+			"type": "object",
+			"properties": {
+				"schema_version": {
+					"type": "number",
+					"enum": [8]
+				},
+				"path": {
+					"type": "string"
+				},
+				"status": {
+					"type": "string",
+					"enum": ["error"]
+				},
+				"kind": {
+					"type": "string",
+					"enum": [
+						"io",
+						"malformed_data",
+						"resource_limit",
+						"unsupported_format",
+						"unsupported_version",
+						"unsupported_capability"
+					]
+				},
+				"message": {
+					"type": "string"
+				},
+				"field": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"offset": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/UnsignedDecimal"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": ["schema_version", "path", "status", "kind", "message", "field", "offset"],
+			"additionalProperties": false
+		}
+	]
+}

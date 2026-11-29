@@ -80,10 +80,10 @@ function sourceInteger(properties: readonly SavedProperty[], name: string) {
 	if (!source) return unavailable("missing_source");
 	const property = rootProperty(source, name);
 	if (!property) return unavailable("not_serialized");
-	if (property.value_kind !== "int" || !Number.isInteger(property.value) || property.value < 0) {
-		return unavailable("wrong_value_kind");
-	}
-	return { status: "available" as const, source: "serialized" as const, value: property.value };
+	if (property.value_kind !== "int") return unavailable("wrong_value_kind");
+	const value = Number(property.value);
+	if (!Number.isSafeInteger(value) || value < 0) return unavailable("wrong_value_kind");
+	return { status: "available" as const, source: "serialized" as const, value };
 }
 
 export function findTextureExports(inspection: SavedAssetInspection) {

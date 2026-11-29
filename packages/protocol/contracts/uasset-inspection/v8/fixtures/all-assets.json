@@ -1,0 +1,175 @@
+{
+	"schema_version": 8,
+	"status": "ok",
+	"path": "example.uasset",
+	"package": {
+		"name": "/Game/Example",
+		"version": {
+			"legacy_file": -9,
+			"legacy_ue3": null,
+			"ue4": 522,
+			"ue5": 1018,
+			"licensee": 0
+		},
+		"package_flags": 0,
+		"summary_size": 64,
+		"total_header_size": 512,
+		"names": { "count": 0, "offset": 64 },
+		"imports": { "count": 0, "offset": 64 },
+		"exports": { "count": 0, "offset": 64 }
+	},
+	"assets": [
+		{
+			"kind": "DataTable",
+			"object_path": "/Game/Example.Plain",
+			"parent_tables": [],
+			"row_count": 0,
+			"rows": []
+		},
+		{
+			"kind": "CompositeDataTable",
+			"object_path": "/Game/Example.Composite",
+			"row_struct": "/Script/Engine.TableRowBase",
+			"parent_tables": ["/Game/Example.Plain"],
+			"row_count": 0,
+			"rows": []
+		},
+		{
+			"kind": "CurveTable",
+			"object_path": "/Game/Example.Curve",
+			"class_path": "/Script/Engine.CurveTable",
+			"properties": [],
+			"row_count": 1,
+			"curve_rows": [{ "name": "Curve", "keys": [{ "time": 0.5, "value": "-infinity" }] }]
+		},
+		{
+			"kind": "StringTable",
+			"object_path": "/Game/Example.Strings",
+			"class_path": "/Script/Engine.StringTable",
+			"string_table_namespace": "Example",
+			"string_table_entries": []
+		},
+		{
+			"kind": "DataAsset",
+			"object_path": "/Game/Example.Data",
+			"class_path": "/Script/Engine.DataAsset",
+			"properties": []
+		},
+		{
+			"kind": "PrimaryDataAsset",
+			"object_path": "/Game/Example.Primary",
+			"class_path": "/Script/Engine.PrimaryDataAsset",
+			"properties": []
+		},
+		{
+			"kind": "UObject",
+			"object_path": "/Game/Example.Object",
+			"class_path": "/Script/CoreUObject.Object",
+			"object_guid": "00000000-00000001-00000002-00000003",
+			"properties": [
+				{
+					"name": "Values",
+					"type": "ArrayProperty",
+					"value_kind": "array",
+					"values": [
+						{ "value_kind": "bool", "value": true },
+						{ "value_kind": "int", "value": "-9223372036854775808" },
+						{ "value_kind": "uint", "value": "18446744073709551615" },
+						{ "value_kind": "float", "value": "nan" },
+						{ "value_kind": "double", "value": "infinity" },
+						{ "value_kind": "name", "value": "Example" },
+						{ "value_kind": "enum", "value": "Example::Entry" },
+						{ "value_kind": "string", "value": "Source" },
+						{ "value_kind": "text", "history": "none", "value": "Unkeyed" },
+						{
+							"value_kind": "text",
+							"history": "base",
+							"namespace": "UI",
+							"key": "Label",
+							"value": "Label"
+						},
+						{ "value_kind": "vector", "x": 16777217.25, "y": "-infinity", "z": 0.5 },
+						{ "value_kind": "int_point", "x": -2147483648, "y": 2147483647 },
+						{
+							"value_kind": "data_table_row_handle",
+							"row_name": "None",
+							"table_object_path": null
+						},
+						{ "value_kind": "object_ref", "value": null },
+						{ "value_kind": "guid", "value": "00000000-00000001-00000002-00000003" },
+						{ "value_kind": "soft_object_path", "value": "/Game/Example.Object" },
+						{
+							"value_kind": "set",
+							"values": [{ "value_kind": "float", "value": 0.5 }]
+						},
+						{
+							"value_kind": "map",
+							"entries": [
+								{
+									"key": { "value_kind": "name", "value": "Key" },
+									"value": { "value_kind": "double", "value": 0.25 }
+								}
+							]
+						},
+						{
+							"value_kind": "struct",
+							"properties": [
+								{
+									"name": "Field",
+									"type": "IntProperty",
+									"value_kind": "int",
+									"value": "1"
+								}
+							]
+						},
+						{ "value_kind": "raw", "reason": "unsupported type", "size": 0 }
+					]
+				},
+				{
+					"name": "Opaque",
+					"type": "UnsupportedProperty",
+					"value_kind": "raw",
+					"reason": "unsupported type",
+					"size": 12
+				}
+			],
+			"tail_bytes": 0
+		},
+		{
+			"kind": "Skeleton",
+			"object_path": "/Game/Example.Skeleton",
+			"class_path": "/Script/Engine.Skeleton",
+			"properties": [],
+			"bones": [{ "name": "root", "parent_index": -1 }]
+		},
+		{
+			"kind": "Enum",
+			"object_path": "/Game/Example.Enum",
+			"class_path": "/Script/Engine.UserDefinedEnum",
+			"enum_cpp_form": "EnumClass",
+			"enum_entries": [
+				{
+					"name": "Example::Entry",
+					"value": "9223372036854775807",
+					"display_name": "Entry"
+				}
+			]
+		},
+		{
+			"kind": "Struct",
+			"object_path": "/Game/Example.Struct",
+			"class_path": "/Script/CoreUObject.UserDefinedStruct",
+			"struct_flags": 1,
+			"struct_fields": [
+				{
+					"name": "Field",
+					"type": "StructProperty",
+					"referenced_path": "/Script/CoreUObject.Vector",
+					"display_name": "Field"
+				}
+			],
+			"properties": []
+		}
+	],
+	"decode_errors": []
+}

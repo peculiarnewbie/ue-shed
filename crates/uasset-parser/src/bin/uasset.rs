@@ -7,22 +7,27 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
+
+#[path = "uasset/streaming.rs"]
+mod streaming;
 
 use serde::{Deserialize, Serialize};
 use uasset_parser::asset::{
     AssetDecodeContext, AssetErrorKind, DecodedAsset, EnumCppForm, decode_export,
 };
 use uasset_parser::asset::{
-    COMPOSITE_DATATABLE_CLASS, DATA_ASSET_CLASS, DATATABLE_CLASS, PRIMARY_DATA_ASSET_CLASS,
-    SKELETON_CLASS, USERDEFINEDENUM_CLASS, USERDEFINEDSTRUCT_CLASS,
+    COMPOSITE_DATATABLE_CLASS, DATATABLE_CLASS, PRIMARY_DATA_ASSET_CLASS, SKELETON_CLASS,
+    USERDEFINEDENUM_CLASS, USERDEFINEDSTRUCT_CLASS,
 };
 use uasset_parser::package::{PackageError, PackageErrorKind, PackageIndex, TableLocation};
 use uasset_parser::property::{PropertyRecord, PropertyValue, RawReason};
 use uasset_parser::schema::{ClassSchema, SchemaProvider, StructSchema};
-use uasset_parser::{Package, PackageSummary};
+use uasset_parser::{ArchiveLimits, Package, PackageSummary};
 
-const SCHEMA_VERSION: u32 = 7;
+const CATALOG_SCHEMA_VERSION: u32 = 7;
+const LEGACY_ERROR_SCHEMA_VERSION: u32 = 7;
+const INSPECTION_SCHEMA_VERSION: u32 = 8;
 const EXIT_SUCCESS: u8 = 0;
 const EXIT_MALFORMED: u8 = 2;
 const EXIT_UNSUPPORTED: u8 = 3;
@@ -67,6 +72,8 @@ enum OutputFormat {
 struct InspectOptions {
     input: Input,
     format: OutputFormat,
+    max_input_bytes: usize,
+    trace_stderr: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -75,6 +82,7 @@ struct CatalogOptions {
     project_root: PathBuf,
     format: OutputFormat,
     concurrency: usize,
+    trace_stderr: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -129,6 +137,8 @@ impl Command {
 
     fn parse_inspect(arguments: Vec<OsString>) -> Result<Self, String> {
         let mut format = OutputFormat::Text;
+        let mut max_input_bytes = ArchiveLimits::default().max_allocation_bytes;
+        let mut trace_stderr = false;
         let mut input = None;
         let mut index = 0;
         while index < arguments.len() {
@@ -143,6 +153,18 @@ impl Command {
                 }
                 Some(value) if value.starts_with("--format=") => {
                     format = parse_format(OsString::from(&value["--format=".len()..]).as_os_str())?;
+                }
+                Some("--max-input-bytes") => {
+                    index += 1;
+                    max_input_bytes =
+                        parse_input_limit(arguments.get(index).and_then(|v| v.to_str()))?;
+                }
+                Some(value) if value.starts_with("--max-input-bytes=") => {
+                    max_input_bytes =
+                        parse_input_limit(Some(&value["--max-input-bytes=".len()..]))?;
+                }
+                Some("--trace-stderr") => {
+                    trace_stderr = true;
                 }
                 Some("-h" | "--help") => {
                     return Err("use uasset help for command usage".to_owned());
@@ -161,6 +183,8 @@ impl Command {
         Ok(Self::Inspect(InspectOptions {
             input: input.ok_or_else(|| "inspect requires a file path or -".to_owned())?,
             format,
+            max_input_bytes,
+            trace_stderr,
         }))
     }
 
@@ -168,6 +192,7 @@ impl Command {
         let mut cache = None;
         let mut format = OutputFormat::Json;
         let mut concurrency = std::thread::available_parallelism().map_or(4, usize::from);
+        let mut trace_stderr = false;
         let mut project_root = None;
         let mut index = 0;
         while index < arguments.len() {
@@ -205,6 +230,9 @@ impl Command {
                         OsString::from(&value["--concurrency=".len()..]).as_os_str(),
                     )?;
                 }
+                Some("--trace-stderr") => {
+                    trace_stderr = true;
+                }
                 Some(value) if value.starts_with('-') => {
                     return Err(format!("unknown catalog option {value:?}"));
                 }
@@ -224,6 +252,7 @@ impl Command {
                 .ok_or_else(|| "catalog requires a project root".to_owned())?,
             format,
             concurrency,
+            trace_stderr,
         }))
     }
 }
@@ -236,6 +265,18 @@ fn parse_concurrency(value: &std::ffi::OsStr) -> Result<usize, String> {
         .ok()
         .filter(|value| *value > 0)
         .ok_or_else(|| "--concurrency requires a positive integer".to_owned())
+}
+
+fn parse_input_limit(value: Option<&str>) -> Result<usize, String> {
+    value
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=isize::MAX as usize).contains(value))
+        .ok_or_else(|| {
+            format!(
+                "--max-input-bytes requires an integer from 1 to {}",
+                isize::MAX
+            )
+        })
 }
 
 fn reject_trailing_arguments(mut arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
@@ -254,38 +295,159 @@ fn parse_format(value: &std::ffi::OsStr) -> Result<OutputFormat, String> {
         None => Err("output format is not valid UTF-8".to_owned()),
     }
 }
-fn inspect(options: &InspectOptions) -> u8 {
-    let input_name = options.input.display_name();
-    let bytes = match read_input(&options.input) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            write_error(
-                options.format,
-                ErrorOutput::io(input_name, error.to_string()),
-            );
-            return EXIT_IO;
-        }
+fn decode_package_exports(
+    source: &[u8],
+    package: &Package,
+    only_datatables: bool,
+) -> (Vec<DecodedAsset>, Vec<DecodeErrorOutput>) {
+    let schemas = EmptySchemas;
+    let context = AssetDecodeContext {
+        source,
+        package,
+        schemas: &schemas,
     };
+    let mut assets = Vec::new();
+    let mut decode_errors = Vec::new();
+    for export in &package.exports {
+        if only_datatables {
+            let is_table = export.class_path.as_ref().is_some_and(|class| {
+                matches!(class.as_str(), DATATABLE_CLASS | COMPOSITE_DATATABLE_CLASS)
+            });
+            if !is_table {
+                continue;
+            }
+        }
+        match decode_export(export, &context) {
+            Ok(Some(decoded)) => assets.push(decoded),
+            Ok(None) => {}
+            Err(error) => {
+                decode_errors.push(DecodeErrorOutput {
+                    object_path: export.object_path.to_string(),
+                    class_path: export.class_path.as_ref().map(ToString::to_string),
+                    kind: asset_error_kind_name(error.kind()),
+                    message: error.message().to_owned(),
+                });
+            }
+        }
+    }
+    (assets, decode_errors)
+}
 
+fn package_output_from_package(package: &Package) -> PackageOutput {
+    let summary = &package.summary;
+    PackageOutput {
+        name: summary.package_name.clone(),
+        version: VersionOutput {
+            legacy_file: summary.versions.legacy_file_version,
+            legacy_ue3: summary.versions.legacy_ue3,
+            ue4: summary.versions.ue4,
+            ue5: summary.versions.ue5,
+            licensee: summary.versions.licensee,
+        },
+        package_flags: summary.versions.package_flags.bits(),
+        summary_size: summary.span.len(),
+        total_header_size: summary.total_header_size,
+        names: TableOutput::from(summary.names),
+        soft_object_paths: summary
+            .soft_object_paths
+            .map(|table| SoftObjectPathsOutput {
+                count: table.count,
+                offset: table.offset.get(),
+                parsed_count: package.soft_object_paths.len(),
+            }),
+        imports: TableOutput::from(summary.imports),
+        exports: TableOutput::from(summary.exports),
+    }
+}
+
+fn inspect(options: &InspectOptions) -> u8 {
+    let trace = options.trace_stderr || streaming::trace_enabled();
+    let input_name = options.input.display_name();
+    let t_read = Instant::now();
+    let bytes = match read_input(&options.input, options.max_input_bytes) {
+        Ok(bytes) => bytes,
+        Err(error) => return write_input_error(options.format, input_name, error, true),
+    };
+    let read_ms = t_read.elapsed().as_secs_f64() * 1000.0;
+
+    let t_parse = Instant::now();
     let package = match Package::parse(&bytes) {
         Ok(package) => package,
         Err(error) => {
             let exit_code = exit_code_for_package_error(&error);
-            write_error(options.format, ErrorOutput::package(input_name, &error));
+            write_error(
+                options.format,
+                ErrorOutput::package(input_name, &error).for_inspection(),
+            );
             return exit_code;
         }
     };
+    let parse_header_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
-    let output = InspectOutput::from_package(input_name, &bytes, &package);
-    let partial = !output.decode_errors.is_empty();
-    let rendered = match render_output(options.format, &output) {
-        Ok(rendered) => rendered,
-        Err(error) => {
-            eprintln!("uasset: failed to serialize output: {error}");
-            return EXIT_INTERNAL;
+    let t_decode = Instant::now();
+    let (assets, decode_errors) = decode_package_exports(&bytes, &package, false);
+    let decode_exports_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+    let partial = !decode_errors.is_empty();
+    let row_count: usize = assets
+        .iter()
+        .map(|asset| match asset {
+            DecodedAsset::DataTable(table) => table.rows.len(),
+            DecodedAsset::CurveTable(curve) => curve.rows.len(),
+            _ => 0,
+        })
+        .sum();
+
+    let t_serialize = Instant::now();
+    let (exit, output_bytes) = match options.format {
+        OutputFormat::Json => {
+            let direct = streaming::DirectInspectOutput {
+                path: &input_name,
+                package: &package,
+                package_output: package_output_from_package(&package),
+                assets: &assets,
+                decode_errors: &decode_errors,
+            };
+            match streaming::write_json_line_stdout(&direct) {
+                Ok(written) => (EXIT_SUCCESS, written),
+                Err(error) => {
+                    eprintln!("uasset: {error}");
+                    (EXIT_INTERNAL, 0)
+                }
+            }
+        }
+        OutputFormat::Text => {
+            let mut output = InspectOutput::from_summary(input_name, &package.summary);
+            if let Some(table) = &mut output.package.soft_object_paths {
+                table.parsed_count = package.soft_object_paths.len();
+            }
+            output.assets = assets
+                .into_iter()
+                .map(|decoded| asset_output_from_decoded(&package, decoded))
+                .collect();
+            output.decode_errors = decode_errors;
+            if partial {
+                output.status = "partial";
+            }
+            let rendered = render_text_output(&output).into_bytes();
+            let written = rendered.len();
+            (write_stdout(&rendered), written)
         }
     };
-    let exit = write_stdout(&rendered);
+    let serialize_ms = t_serialize.elapsed().as_secs_f64() * 1000.0;
+    if trace {
+        streaming::emit_trace(&streaming::UassetTraceOutput {
+            event: "uasset_trace",
+            operation: "inspect",
+            read_ms,
+            parse_header_ms,
+            decode_exports_ms,
+            serialize_ms,
+            input_bytes: bytes.len(),
+            output_bytes,
+            export_count: package.exports.len(),
+            row_count,
+        });
+    }
     if exit == EXIT_SUCCESS && partial {
         EXIT_PARTIAL
     } else {
@@ -299,17 +461,16 @@ fn authoring(options: &InspectOptions) -> u8 {
         return EXIT_USAGE;
     }
 
+    let trace = options.trace_stderr || streaming::trace_enabled();
     let input_name = options.input.display_name();
-    let bytes = match read_input(&options.input) {
+    let t_read = Instant::now();
+    let bytes = match read_input(&options.input, options.max_input_bytes) {
         Ok(bytes) => bytes,
-        Err(error) => {
-            write_error(
-                options.format,
-                ErrorOutput::io(input_name, error.to_string()),
-            );
-            return EXIT_IO;
-        }
+        Err(error) => return write_input_error(options.format, input_name, error, false),
     };
+    let read_ms = t_read.elapsed().as_secs_f64() * 1000.0;
+
+    let t_parse = Instant::now();
     let package = match Package::parse(&bytes) {
         Ok(package) => package,
         Err(error) => {
@@ -318,11 +479,16 @@ fn authoring(options: &InspectOptions) -> u8 {
             return exit_code;
         }
     };
-    let output = InspectOutput::from_package(input_name, &bytes, &package);
-    let mut tables = output
-        .assets
-        .iter()
-        .filter(|asset| matches!(asset.kind, "DataTable" | "CompositeDataTable"));
+    let parse_header_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+
+    let t_decode = Instant::now();
+    let (assets, decode_errors) = decode_package_exports(&bytes, &package, true);
+    let decode_exports_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+
+    let mut tables = assets.iter().filter_map(|asset| match asset {
+        DecodedAsset::DataTable(table) => Some(table),
+        _ => None,
+    });
     let Some(table) = tables.next() else {
         eprintln!("uasset: package contains no supported DataTable export");
         return EXIT_UNSUPPORTED;
@@ -332,17 +498,36 @@ fn authoring(options: &InspectOptions) -> u8 {
         return EXIT_UNSUPPORTED;
     }
 
-    let authoring = AuthoringSnapshotOutput::from_inspect(&output, table);
-    let partial = authoring.completeness == "partial";
-    let mut rendered = match serde_json::to_vec(&authoring) {
-        Ok(rendered) => rendered,
+    let t_serialize = Instant::now();
+    let partial = !decode_errors.is_empty() || streaming::table_contains_unsupported(table);
+    let snapshot = streaming::DirectAuthoringSnapshot {
+        package: &package,
+        table,
+        decode_errors: &decode_errors,
+        partial,
+    };
+    let (exit, output_bytes) = match streaming::write_json_line_stdout(&snapshot) {
+        Ok(written) => (EXIT_SUCCESS, written),
         Err(error) => {
-            eprintln!("uasset: failed to serialize authoring output: {error}");
-            return EXIT_INTERNAL;
+            eprintln!("uasset: {error}");
+            (EXIT_INTERNAL, 0)
         }
     };
-    rendered.push(b'\n');
-    let exit = write_stdout(&rendered);
+    let serialize_ms = t_serialize.elapsed().as_secs_f64() * 1000.0;
+    if trace {
+        streaming::emit_trace(&streaming::UassetTraceOutput {
+            event: "uasset_trace",
+            operation: "authoring",
+            read_ms,
+            parse_header_ms,
+            decode_exports_ms,
+            serialize_ms,
+            input_bytes: bytes.len(),
+            output_bytes,
+            export_count: package.exports.len(),
+            row_count: table.rows.len(),
+        });
+    }
     if exit == EXIT_SUCCESS && partial {
         EXIT_PARTIAL
     } else {
@@ -351,8 +536,10 @@ fn authoring(options: &InspectOptions) -> u8 {
 }
 
 fn catalog(options: &CatalogOptions) -> u8 {
+    let trace = options.trace_stderr || streaming::trace_enabled();
     let content_root = options.project_root.join("Content");
     let mut asset_paths = Vec::new();
+    let t_enumerate = Instant::now();
     emit_catalog_progress(CatalogProgressOutput {
         event: "catalog_progress",
         cache_hits: 0,
@@ -372,8 +559,11 @@ fn catalog(options: &CatalogOptions) -> u8 {
         return EXIT_IO;
     }
     asset_paths.sort();
+    let enumerate_ms = t_enumerate.elapsed().as_secs_f64() * 1000.0;
     let total_assets = asset_paths.len();
-    let mut cached_by_path = load_catalog_cache(options.cache.as_deref())
+    let t_scan = Instant::now();
+    let cache_limit = ArchiveLimits::default().max_allocation_bytes;
+    let mut cached_by_path = load_catalog_cache(options.cache.as_deref(), cache_limit)
         .map(|cache| {
             cache
                 .entries
@@ -417,16 +607,22 @@ fn catalog(options: &CatalogOptions) -> u8 {
 
     let processed = AtomicUsize::new(completed_entries.len());
     let table_count = AtomicUsize::new(cached_tables);
+    let next_index = AtomicUsize::new(0);
     let worker_count = options.concurrency.min(pending.len().max(1));
-    let chunk_size = pending.len().div_ceil(worker_count);
+    let pending_slice = pending.as_slice();
     let results = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for chunk in pending.chunks(chunk_size.max(1)) {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
             let processed = &processed;
             let table_count = &table_count;
+            let next_index = &next_index;
             handles.push(scope.spawn(move || {
-                let mut entries = Vec::with_capacity(chunk.len());
-                for signature in chunk {
+                let mut entries = Vec::new();
+                loop {
+                    let index = next_index.fetch_add(1, Ordering::Relaxed);
+                    let Some(signature) = pending_slice.get(index) else {
+                        break;
+                    };
                     let entry = inspect_asset_for_catalog(signature);
                     let tables_found = table_count.fetch_add(entry.tables.len(), Ordering::Relaxed)
                         + entry.tables.len();
@@ -457,6 +653,8 @@ fn catalog(options: &CatalogOptions) -> u8 {
         completed_entries.extend(result);
     }
     completed_entries.sort_by(|left, right| left.path.cmp(&right.path));
+    let scan_ms = t_scan.elapsed().as_secs_f64() * 1000.0;
+    let t_write_cache = Instant::now();
     emit_catalog_progress(CatalogProgressOutput {
         event: "catalog_progress",
         cache_hits,
@@ -479,6 +677,7 @@ fn catalog(options: &CatalogOptions) -> u8 {
             .entry("catalog_cache_write".to_owned())
             .or_insert(0) += 1;
     }
+    let write_cache_ms = t_write_cache.elapsed().as_secs_f64() * 1000.0;
     tables.sort_by(|left, right| left.object_path.cmp(&right.object_path));
     let diagnostics = failure_counts
         .into_iter()
@@ -490,7 +689,7 @@ fn catalog(options: &CatalogOptions) -> u8 {
         })
         .collect();
     let output = CatalogOutput {
-        schema_version: SCHEMA_VERSION,
+        schema_version: CATALOG_SCHEMA_VERSION,
         cache_hits,
         changed_assets: pending.len(),
         project_root: options.project_root.to_string_lossy().into_owned(),
@@ -498,15 +697,29 @@ fn catalog(options: &CatalogOptions) -> u8 {
         tables,
         diagnostics,
     };
-    let mut rendered = match serde_json::to_vec(&output) {
-        Ok(rendered) => rendered,
+    let t_serialize = Instant::now();
+    let (exit, output_bytes) = match streaming::write_json_line_stdout(&output) {
+        Ok(written) => (EXIT_SUCCESS, written),
         Err(error) => {
-            eprintln!("uasset: failed to serialize catalog output: {error}");
-            return EXIT_INTERNAL;
+            eprintln!("uasset: {error}");
+            (EXIT_INTERNAL, 0)
         }
     };
-    rendered.push(b'\n');
-    let exit = write_stdout(&rendered);
+    let serialize_ms = t_serialize.elapsed().as_secs_f64() * 1000.0;
+    if trace {
+        streaming::emit_catalog_trace(&streaming::UassetCatalogTraceOutput {
+            event: "uasset_catalog_trace",
+            operation: "catalog",
+            enumerate_ms,
+            scan_ms,
+            write_cache_ms,
+            serialize_ms,
+            scanned_assets: total_assets,
+            cache_hits,
+            tables_found: output.tables.len(),
+            output_bytes,
+        });
+    }
     if exit == EXIT_SUCCESS {
         emit_catalog_progress(CatalogProgressOutput {
             event: "catalog_progress",
@@ -676,9 +889,9 @@ fn package_error_code(error: &PackageError) -> &'static str {
     }
 }
 
-fn load_catalog_cache(path: Option<&Path>) -> Option<CatalogCache> {
-    let path = path?;
-    let cache: CatalogCache = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+fn load_catalog_cache(path: Option<&Path>, limit: usize) -> Option<CatalogCache> {
+    let bytes = read_bounded_file(path?, limit).ok()?;
+    let cache: CatalogCache = serde_json::from_slice(&bytes).ok()?;
     (cache.version == CATALOG_CACHE_VERSION).then_some(cache)
 }
 
@@ -702,29 +915,92 @@ fn emit_catalog_progress(progress: CatalogProgressOutput) {
     }
 }
 
-fn read_input(input: &Input) -> io::Result<Vec<u8>> {
-    match input {
-        Input::File(path) => fs::read(path),
-        Input::Stdin => {
-            let mut bytes = Vec::new();
-            io::stdin().lock().read_to_end(&mut bytes)?;
-            Ok(bytes)
-        }
+#[derive(Debug)]
+enum InputError {
+    Io(io::Error),
+    LimitExceeded(usize),
+    AllocationFailed(usize),
+}
+
+impl From<io::Error> for InputError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
     }
 }
 
-fn render_output(
-    format: OutputFormat,
-    output: &InspectOutput,
-) -> Result<Vec<u8>, serde_json::Error> {
-    match format {
-        OutputFormat::Text => Ok(render_text_output(output).into_bytes()),
-        OutputFormat::Json => {
-            let mut rendered = serde_json::to_vec(output)?;
-            rendered.push(b'\n');
-            Ok(rendered)
-        }
+fn read_input(input: &Input, limit: usize) -> Result<Vec<u8>, InputError> {
+    match input {
+        Input::File(path) => read_bounded_file(path, limit),
+        Input::Stdin => read_bounded(io::stdin().lock(), limit),
     }
+}
+
+fn read_bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>, InputError> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() > limit as u64 {
+        return Err(InputError::LimitExceeded(limit));
+    }
+    read_bounded(file, limit)
+}
+
+fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>, InputError> {
+    // The extra byte distinguishes an exact fit from an oversized input.
+    let mut reader = reader.take(limit as u64 + 1);
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let count = match reader.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let len = bytes.len() + count;
+        if len > limit {
+            return Err(InputError::LimitExceeded(limit));
+        }
+        if len > bytes.capacity() {
+            // Grow geometrically while keeping the buffer capacity within the input limit.
+            let capacity = len.max(bytes.capacity().saturating_mul(2).min(limit));
+            bytes
+                .try_reserve_exact(capacity - bytes.len())
+                .map_err(|_| InputError::AllocationFailed(capacity))?;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+}
+
+fn write_input_error(
+    format: OutputFormat,
+    path: String,
+    error: InputError,
+    inspection: bool,
+) -> u8 {
+    let (exit_code, output) = match error {
+        InputError::Io(error) => (EXIT_IO, ErrorOutput::io(path, error.to_string())),
+        InputError::LimitExceeded(limit) => (
+            EXIT_RESOURCE_LIMIT,
+            ErrorOutput::new(
+                path,
+                "resource_limit",
+                format!("input exceeds the {limit}-byte limit"),
+            ),
+        ),
+        InputError::AllocationFailed(capacity) => (
+            EXIT_RESOURCE_LIMIT,
+            ErrorOutput::new(
+                path,
+                "resource_limit",
+                format!("could not allocate {capacity} bytes for input"),
+            ),
+        ),
+    };
+    if inspection {
+        write_error(format, output.for_inspection());
+    } else {
+        write_error(format, output);
+    }
+    exit_code
 }
 
 fn render_text_output(output: &InspectOutput) -> String {
@@ -775,86 +1051,7 @@ fn render_text_output(output: &InspectOutput) -> String {
     )
     .unwrap();
     for asset in &output.assets {
-        writeln!(
-            rendered,
-            "asset: {} {} rows={}",
-            asset.kind, asset.object_path, asset.row_count
-        )
-        .unwrap();
-        if let Some(row_struct) = &asset.row_struct {
-            writeln!(rendered, "row_struct: {row_struct}").unwrap();
-        }
-        if let Some(class_path) = &asset.class_path {
-            writeln!(rendered, "class: {class_path}").unwrap();
-        }
-        if let Some(namespace) = &asset.string_table_namespace {
-            writeln!(rendered, "namespace: {namespace}").unwrap();
-        }
-        if let Some(cpp_form) = &asset.enum_cpp_form {
-            writeln!(rendered, "cpp_form: {cpp_form}").unwrap();
-        }
-        for entry in &asset.enum_entries {
-            match &entry.display_name {
-                Some(display_name) => writeln!(
-                    rendered,
-                    "  {} = {} ({display_name:?})",
-                    entry.name, entry.value
-                )
-                .unwrap(),
-                None => writeln!(rendered, "  {} = {}", entry.name, entry.value).unwrap(),
-            }
-        }
-        if let Some(struct_flags) = asset.struct_flags {
-            writeln!(rendered, "struct_flags: {struct_flags:#x}").unwrap();
-        }
-        for field in &asset.struct_fields {
-            let mut line = format!("  {} ({})", field.name, field.type_name);
-            if let Some(referenced) = &field.referenced_path {
-                line.push_str(&format!(" -> {referenced}"));
-            }
-            if let Some(display_name) = &field.display_name {
-                line.push_str(&format!(" [{display_name:?}]"));
-            }
-            writeln!(rendered, "{line}").unwrap();
-        }
-        for property in &asset.properties {
-            writeln!(
-                rendered,
-                "  {} ({}) = {}",
-                property.name,
-                property.type_name,
-                property.value.render()
-            )
-            .unwrap();
-        }
-        for row in &asset.rows {
-            writeln!(rendered, "  row {}:", row.name).unwrap();
-            for property in &row.properties {
-                writeln!(
-                    rendered,
-                    "    {} ({}) = {}",
-                    property.name,
-                    property.type_name,
-                    property.value.render()
-                )
-                .unwrap();
-            }
-        }
-        for row in &asset.curve_rows {
-            writeln!(rendered, "  curve {}:", row.name).unwrap();
-            for key in &row.keys {
-                writeln!(rendered, "    {} => {}", key.time, key.value).unwrap();
-            }
-        }
-        for entry in &asset.string_table_entries {
-            writeln!(rendered, "  {} = {}", entry.key, entry.source).unwrap();
-        }
-        if !asset.bones.is_empty() {
-            writeln!(rendered, "  bones: {}", asset.bones.len()).unwrap();
-            for bone in &asset.bones {
-                writeln!(rendered, "    {} parent={}", bone.name, bone.parent_index).unwrap();
-            }
-        }
+        asset.render_text(&mut rendered);
     }
     for error in &output.decode_errors {
         writeln!(
@@ -867,6 +1064,171 @@ fn render_text_output(output: &InspectOutput) -> String {
     rendered
 }
 
+impl AssetOutput {
+    fn render_text(&self, rendered: &mut String) {
+        use AssetOutput::*;
+
+        match self {
+            DataTable(table) | CompositeDataTable(table) => {
+                let kind = if matches!(self, DataTable(_)) {
+                    "DataTable"
+                } else {
+                    "CompositeDataTable"
+                };
+                render_asset_header(rendered, kind, &table.object_path, table.row_count, None);
+                if let Some(row_struct) = &table.row_struct {
+                    writeln!(rendered, "row_struct: {row_struct}").unwrap();
+                }
+                for row in &table.rows {
+                    writeln!(rendered, "  row {}:", row.name).unwrap();
+                    render_properties(rendered, &row.properties, "    ");
+                }
+            }
+            CurveTable {
+                object_path,
+                class_path,
+                properties,
+                row_count,
+                curve_rows,
+            } => {
+                render_asset_header(
+                    rendered,
+                    "CurveTable",
+                    object_path,
+                    *row_count,
+                    Some(class_path),
+                );
+                render_properties(rendered, properties, "  ");
+                for row in curve_rows {
+                    writeln!(rendered, "  curve {}:", row.name).unwrap();
+                    for key in &row.keys {
+                        writeln!(rendered, "    {} => {}", key.time, key.value).unwrap();
+                    }
+                }
+            }
+            StringTable {
+                object_path,
+                class_path,
+                string_table_namespace,
+                string_table_entries,
+            } => {
+                render_asset_header(rendered, "StringTable", object_path, 0, Some(class_path));
+                writeln!(rendered, "namespace: {string_table_namespace}").unwrap();
+                for entry in string_table_entries {
+                    writeln!(rendered, "  {} = {}", entry.key, entry.source).unwrap();
+                }
+            }
+            DataAsset(object)
+            | PrimaryDataAsset(object)
+            | UObject { object, .. }
+            | Skeleton { object, .. } => {
+                let kind = match self {
+                    DataAsset(_) => "DataAsset",
+                    PrimaryDataAsset(_) => "PrimaryDataAsset",
+                    UObject { .. } => "UObject",
+                    _ => "Skeleton",
+                };
+                render_asset_header(
+                    rendered,
+                    kind,
+                    &object.object_path,
+                    0,
+                    Some(&object.class_path),
+                );
+                render_properties(rendered, &object.properties, "  ");
+                if let Skeleton { bones, .. } = self {
+                    if !bones.is_empty() {
+                        writeln!(rendered, "  bones: {}", bones.len()).unwrap();
+                        for bone in bones {
+                            writeln!(rendered, "    {} parent={}", bone.name, bone.parent_index)
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+            Enum {
+                object_path,
+                class_path,
+                enum_cpp_form,
+                enum_entries,
+            } => {
+                render_asset_header(
+                    rendered,
+                    "Enum",
+                    object_path,
+                    enum_entries.len(),
+                    Some(class_path),
+                );
+                writeln!(rendered, "cpp_form: {enum_cpp_form}").unwrap();
+                for entry in enum_entries {
+                    match &entry.display_name {
+                        Some(display_name) => writeln!(
+                            rendered,
+                            "  {} = {} ({display_name:?})",
+                            entry.name, entry.value
+                        )
+                        .unwrap(),
+                        None => writeln!(rendered, "  {} = {}", entry.name, entry.value).unwrap(),
+                    }
+                }
+            }
+            Struct {
+                object_path,
+                class_path,
+                struct_flags,
+                struct_fields,
+                properties,
+            } => {
+                render_asset_header(
+                    rendered,
+                    "Struct",
+                    object_path,
+                    struct_fields.len(),
+                    Some(class_path),
+                );
+                writeln!(rendered, "struct_flags: {struct_flags:#x}").unwrap();
+                for field in struct_fields {
+                    write!(rendered, "  {} ({})", field.name, field.type_name).unwrap();
+                    if let Some(path) = &field.referenced_path {
+                        write!(rendered, " -> {path}").unwrap();
+                    }
+                    if let Some(display_name) = &field.display_name {
+                        write!(rendered, " [{display_name:?}]").unwrap();
+                    }
+                    rendered.push('\n');
+                }
+                render_properties(rendered, properties, "  ");
+            }
+        }
+    }
+}
+
+fn render_asset_header(
+    rendered: &mut String,
+    kind: &str,
+    object_path: &str,
+    row_count: usize,
+    class_path: Option<&str>,
+) {
+    writeln!(rendered, "asset: {kind} {object_path} rows={row_count}").unwrap();
+    if let Some(class_path) = class_path {
+        writeln!(rendered, "class: {class_path}").unwrap();
+    }
+}
+
+fn render_properties(rendered: &mut String, properties: &[PropertyOutput], indent: &str) {
+    for property in properties {
+        writeln!(
+            rendered,
+            "{indent}{} ({}) = {}",
+            property.name,
+            property.type_name,
+            property.value.render()
+        )
+        .unwrap();
+    }
+}
+
 fn write_stdout(bytes: &[u8]) -> u8 {
     if let Err(error) = io::stdout().lock().write_all(bytes) {
         eprintln!("uasset: failed to write output: {error}");
@@ -876,7 +1238,7 @@ fn write_stdout(bytes: &[u8]) -> u8 {
     }
 }
 
-fn write_error(format: OutputFormat, error: ErrorOutput) {
+fn write_error<T: Serialize + std::fmt::Display>(format: OutputFormat, error: ErrorOutput<T>) {
     match format {
         OutputFormat::Text => {
             let location = match (error.offset, error.field.as_deref()) {
@@ -1016,7 +1378,6 @@ struct InspectOutput {
     package: PackageOutput,
     assets: Vec<AssetOutput>,
     /// Exports that failed to decode. Non-empty implies `status: "partial"`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     decode_errors: Vec<DecodeErrorOutput>,
 }
 
@@ -1029,381 +1390,10 @@ struct DecodeErrorOutput {
     message: String,
 }
 
-#[derive(Serialize)]
-struct AuthoringSnapshotOutput {
-    contract: AuthoringContractOutput,
-    authority: AuthoringAuthorityOutput,
-    completeness: &'static str,
-    fingerprint: AuthoringUnavailableEvidenceOutput,
-    producer: AuthoringProducerOutput,
-    table: AuthoringTableOutput,
-    diagnostics: Vec<AuthoringDiagnosticOutput>,
-}
-
-#[derive(Serialize)]
-struct AuthoringContractOutput {
-    name: &'static str,
-    version: AuthoringVersionOutput,
-}
-
-#[derive(Serialize)]
-struct AuthoringVersionOutput {
-    major: u32,
-    minor: u32,
-}
-
-#[derive(Serialize)]
-struct AuthoringAuthorityOutput {
-    kind: &'static str,
-    #[serde(rename = "packageName")]
-    package_name: String,
-}
-
-#[derive(Serialize)]
-struct AuthoringProducerOutput {
-    name: &'static str,
-    version: &'static str,
-}
-
-#[derive(Serialize)]
-struct AuthoringUnavailableEvidenceOutput {
-    status: &'static str,
-    reason: &'static str,
-}
-
-#[derive(Serialize)]
-struct AuthoringTableOutput {
-    kind: &'static str,
-    #[serde(rename = "objectPath")]
-    object_path: String,
-    #[serde(rename = "packageName")]
-    package_name: String,
-    #[serde(rename = "rowStruct")]
-    row_struct: String,
-    #[serde(rename = "parentTables")]
-    parent_tables: Vec<String>,
-    rows: Vec<AuthoringRowOutput>,
-    schema: AuthoringUnavailableEvidenceOutput,
-}
-
-#[derive(Serialize)]
-struct AuthoringRowOutput {
-    id: String,
-    name: String,
-    fields: Vec<AuthoringFieldOutput>,
-}
-
-#[derive(Serialize)]
-struct AuthoringFieldOutput {
-    name: String,
-    #[serde(rename = "typeName")]
-    type_name: String,
-    value: AuthoringValueOutput,
-}
-
-#[derive(Serialize)]
-struct AuthoringMapEntryOutput {
-    key: AuthoringValueOutput,
-    value: AuthoringValueOutput,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum AuthoringValueOutput {
-    Bool {
-        value: bool,
-    },
-    Int {
-        value: String,
-    },
-    Uint {
-        value: String,
-    },
-    Float {
-        value: AuthoringFloatOutput,
-    },
-    Double {
-        value: AuthoringFloatOutput,
-    },
-    Name {
-        value: String,
-    },
-    Enum {
-        value: String,
-    },
-    String {
-        value: String,
-    },
-    Text {
-        value: String,
-    },
-    Vector {
-        x: f64,
-        y: f64,
-        z: f64,
-    },
-    RowReference {
-        #[serde(rename = "tableObjectPath")]
-        table_object_path: Option<String>,
-        #[serde(rename = "rowName")]
-        row_name: String,
-    },
-    ObjectRef {
-        value: Option<String>,
-    },
-    Guid {
-        value: String,
-    },
-    SoftObjectPath {
-        value: String,
-    },
-    Array {
-        values: Vec<AuthoringValueOutput>,
-    },
-    Set {
-        values: Vec<AuthoringValueOutput>,
-    },
-    Map {
-        entries: Vec<AuthoringMapEntryOutput>,
-    },
-    Struct {
-        fields: Vec<AuthoringFieldOutput>,
-    },
-    Unsupported {
-        reason: String,
-        #[serde(rename = "byteSize")]
-        byte_size: u64,
-    },
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum AuthoringFloatOutput {
-    Finite(f64),
-    Special(&'static str),
-}
-
-impl AuthoringFloatOutput {
-    fn from_f64(value: f64) -> Self {
-        if value.is_nan() {
-            Self::Special("nan")
-        } else if value == f64::INFINITY {
-            Self::Special("infinity")
-        } else if value == f64::NEG_INFINITY {
-            Self::Special("-infinity")
-        } else {
-            Self::Finite(value)
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct AuthoringDiagnosticOutput {
-    code: &'static str,
-    message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<String>,
-}
-
-impl AuthoringSnapshotOutput {
-    fn from_inspect(inspect: &InspectOutput, table: &AssetOutput) -> Self {
-        let mut partial = !inspect.decode_errors.is_empty();
-        let rows = table
-            .rows
-            .iter()
-            .map(|row| {
-                let fields = row
-                    .properties
-                    .iter()
-                    .map(|property| {
-                        if property.value.contains_unsupported() {
-                            partial = true;
-                        }
-                        AuthoringFieldOutput::from_property(property)
-                    })
-                    .collect();
-                AuthoringRowOutput {
-                    id: format!("row:{}", row.name),
-                    name: row.name.clone(),
-                    fields,
-                }
-            })
-            .collect();
-        Self {
-            contract: AuthoringContractOutput {
-                name: "unreal-authoring",
-                version: AuthoringVersionOutput { major: 2, minor: 1 },
-            },
-            authority: AuthoringAuthorityOutput {
-                kind: "project_files",
-                package_name: inspect.package.name.clone(),
-            },
-            completeness: if partial { "partial" } else { "complete" },
-            fingerprint: AuthoringUnavailableEvidenceOutput {
-                status: "unavailable",
-                reason: "The saved-package producer does not emit a canonical fingerprint yet.",
-            },
-            producer: AuthoringProducerOutput {
-                name: "uasset-parser",
-                version: env!("CARGO_PKG_VERSION"),
-            },
-            table: AuthoringTableOutput {
-                kind: if table.kind == "CompositeDataTable" {
-                    "composite_data_table"
-                } else {
-                    "data_table"
-                },
-                object_path: table.object_path.clone(),
-                package_name: inspect.package.name.clone(),
-                row_struct: table.row_struct.clone().unwrap_or_default(),
-                parent_tables: table.parent_tables.clone(),
-                rows,
-                schema: AuthoringUnavailableEvidenceOutput {
-                    status: "unavailable",
-                    reason: "Saved row-structure schema has not been resolved for this table.",
-                },
-            },
-            diagnostics: inspect
-                .decode_errors
-                .iter()
-                .map(|error| AuthoringDiagnosticOutput {
-                    code: error.kind,
-                    message: error.message.clone(),
-                    path: Some(error.object_path.clone()),
-                })
-                .collect(),
-        }
-    }
-}
-
-impl AuthoringFieldOutput {
-    fn from_property(property: &PropertyOutput) -> Self {
-        Self {
-            name: property.name.clone(),
-            type_name: property.type_name.clone(),
-            value: AuthoringValueOutput::from_property(&property.value),
-        }
-    }
-}
-
-impl AuthoringValueOutput {
-    fn from_property(value: &PropertyValueOutput) -> Self {
-        match value {
-            PropertyValueOutput::Bool { value } => Self::Bool { value: *value },
-            PropertyValueOutput::Int { value } => Self::Int {
-                value: value.to_string(),
-            },
-            PropertyValueOutput::Uint { value } => Self::Uint {
-                value: value.to_string(),
-            },
-            PropertyValueOutput::Float { value } => Self::Float {
-                value: AuthoringFloatOutput::from_f64(f64::from(*value)),
-            },
-            PropertyValueOutput::Double { value } => Self::Double {
-                value: AuthoringFloatOutput::from_f64(*value),
-            },
-            PropertyValueOutput::Name { value } => Self::Name {
-                value: value.clone(),
-            },
-            PropertyValueOutput::Enum { value } => Self::Enum {
-                value: value.clone(),
-            },
-            PropertyValueOutput::String { value } => Self::String {
-                value: value.clone(),
-            },
-            PropertyValueOutput::Text { value, .. } => Self::Text {
-                value: value.clone(),
-            },
-            PropertyValueOutput::Vector { x, y, z } => Self::Vector {
-                x: *x,
-                y: *y,
-                z: *z,
-            },
-            PropertyValueOutput::IntPoint { x, y } => Self::Struct {
-                fields: vec![
-                    AuthoringFieldOutput {
-                        name: "X".to_owned(),
-                        type_name: "IntProperty".to_owned(),
-                        value: Self::Int {
-                            value: x.to_string(),
-                        },
-                    },
-                    AuthoringFieldOutput {
-                        name: "Y".to_owned(),
-                        type_name: "IntProperty".to_owned(),
-                        value: Self::Int {
-                            value: y.to_string(),
-                        },
-                    },
-                ],
-            },
-            PropertyValueOutput::DataTableRowHandle {
-                table_object_path,
-                row_name,
-            } => Self::RowReference {
-                table_object_path: table_object_path.clone(),
-                row_name: row_name.clone(),
-            },
-            PropertyValueOutput::ObjectRef { value } => Self::ObjectRef {
-                value: value.clone(),
-            },
-            PropertyValueOutput::Guid { value } => Self::Guid {
-                value: value.clone(),
-            },
-            PropertyValueOutput::SoftObjectPath { value } => Self::SoftObjectPath {
-                value: value.clone(),
-            },
-            PropertyValueOutput::Array { values } => Self::Array {
-                values: values.iter().map(Self::from_property).collect(),
-            },
-            PropertyValueOutput::Set { values } => Self::Set {
-                values: values.iter().map(Self::from_property).collect(),
-            },
-            PropertyValueOutput::Map { entries } => Self::Map {
-                entries: entries
-                    .iter()
-                    .map(|entry| AuthoringMapEntryOutput {
-                        key: Self::from_property(&entry.key),
-                        value: Self::from_property(&entry.value),
-                    })
-                    .collect(),
-            },
-            PropertyValueOutput::Struct { properties } => Self::Struct {
-                fields: properties
-                    .iter()
-                    .map(AuthoringFieldOutput::from_property)
-                    .collect(),
-            },
-            PropertyValueOutput::Raw { reason, size } => Self::Unsupported {
-                reason: reason.clone(),
-                byte_size: *size,
-            },
-        }
-    }
-}
-
-impl PropertyValueOutput {
-    fn contains_unsupported(&self) -> bool {
-        match self {
-            Self::Raw { .. } => true,
-            Self::Array { values } | Self::Set { values } => {
-                values.iter().any(Self::contains_unsupported)
-            }
-            Self::Map { entries } => entries.iter().any(|entry| {
-                entry.key.contains_unsupported() || entry.value.contains_unsupported()
-            }),
-            Self::Struct { properties } => properties
-                .iter()
-                .any(|property| property.value.contains_unsupported()),
-            _ => false,
-        }
-    }
-}
-
 impl InspectOutput {
     fn from_summary(path: String, summary: &PackageSummary) -> Self {
         Self {
-            schema_version: SCHEMA_VERSION,
+            schema_version: INSPECTION_SCHEMA_VERSION,
             status: "ok",
             path,
             package: PackageOutput {
@@ -1437,6 +1427,7 @@ impl InspectOutput {
     /// Decodes every export, collecting per-export failures instead of aborting.
     /// A single unsupported or malformed export no longer blanks the whole file;
     /// callers report `status: "partial"` when `decode_errors` is non-empty.
+    #[cfg(test)]
     fn from_package(path: String, source: &[u8], package: &Package) -> Self {
         let mut output = Self::from_summary(path, &package.summary);
         if let Some(table) = &mut output.package.soft_object_paths {
@@ -1485,55 +1476,35 @@ fn asset_error_kind_name(kind: AssetErrorKind) -> &'static str {
 
 fn asset_output_from_decoded(package: &Package, decoded: DecodedAsset) -> AssetOutput {
     match decoded {
-        DecodedAsset::DataTable(datatable) => AssetOutput {
-            tail_bytes: 0,
-            bones: Vec::new(),
-            kind: match datatable.kind {
-                uasset_parser::asset::DataTableKind::Plain => "DataTable",
-                uasset_parser::asset::DataTableKind::Composite => "CompositeDataTable",
-            },
-            object_path: datatable.object_path.to_string(),
-            class_path: None,
-            object_guid: None,
-            row_struct: datatable.row_struct.map(|path| path.to_string()),
-            parent_tables: datatable
-                .parent_tables
-                .iter()
-                .map(|path| path.to_string())
-                .collect(),
-            string_table_namespace: None,
-            string_table_entries: Vec::new(),
-            enum_cpp_form: None,
-            enum_entries: Vec::new(),
-            struct_flags: None,
-            struct_fields: Vec::new(),
-            properties: Vec::new(),
-            row_count: datatable.rows.len(),
-            curve_rows: Vec::new(),
-            rows: datatable
-                .rows
-                .iter()
-                .map(|row| RowOutput {
-                    name: resolve_name_or_placeholder(package, row.name),
-                    properties: property_outputs(package, &row.properties),
-                })
-                .collect(),
-        },
-        DecodedAsset::CurveTable(curve_table) => AssetOutput {
-            tail_bytes: 0,
-            bones: Vec::new(),
-            kind: "CurveTable",
+        DecodedAsset::DataTable(datatable) => {
+            let table = DataTableOutput {
+                object_path: datatable.object_path.to_string(),
+                row_struct: datatable.row_struct.map(|path| path.to_string()),
+                parent_tables: datatable
+                    .parent_tables
+                    .iter()
+                    .map(|path| path.to_string())
+                    .collect(),
+                row_count: datatable.rows.len(),
+                rows: datatable
+                    .rows
+                    .iter()
+                    .map(|row| RowOutput {
+                        name: resolve_name_or_placeholder(package, row.name),
+                        properties: property_outputs(package, &row.properties),
+                    })
+                    .collect(),
+            };
+            match datatable.kind {
+                uasset_parser::asset::DataTableKind::Plain => AssetOutput::DataTable(table),
+                uasset_parser::asset::DataTableKind::Composite => {
+                    AssetOutput::CompositeDataTable(table)
+                }
+            }
+        }
+        DecodedAsset::CurveTable(curve_table) => AssetOutput::CurveTable {
             object_path: curve_table.object_path.to_string(),
-            class_path: Some(uasset_parser::asset::CURVETABLE_CLASS.to_owned()),
-            object_guid: None,
-            row_struct: None,
-            parent_tables: Vec::new(),
-            string_table_namespace: None,
-            string_table_entries: Vec::new(),
-            enum_cpp_form: None,
-            enum_entries: Vec::new(),
-            struct_flags: None,
-            struct_fields: Vec::new(),
+            class_path: uasset_parser::asset::CURVETABLE_CLASS.to_owned(),
             properties: property_outputs(package, &curve_table.properties),
             row_count: curve_table.rows.len(),
             curve_rows: curve_table
@@ -1551,18 +1522,11 @@ fn asset_output_from_decoded(package: &Package, decoded: DecodedAsset) -> AssetO
                         .collect(),
                 })
                 .collect(),
-            rows: Vec::new(),
         },
-        DecodedAsset::StringTable(string_table) => AssetOutput {
-            tail_bytes: 0,
-            bones: Vec::new(),
-            kind: "StringTable",
+        DecodedAsset::StringTable(string_table) => AssetOutput::StringTable {
             object_path: string_table.object_path.to_string(),
-            class_path: Some(uasset_parser::asset::STRINGTABLE_CLASS.to_owned()),
-            object_guid: None,
-            row_struct: None,
-            parent_tables: Vec::new(),
-            string_table_namespace: Some(string_table.namespace),
+            class_path: uasset_parser::asset::STRINGTABLE_CLASS.to_owned(),
+            string_table_namespace: string_table.namespace,
             string_table_entries: string_table
                 .entries
                 .into_iter()
@@ -1571,70 +1535,36 @@ fn asset_output_from_decoded(package: &Package, decoded: DecodedAsset) -> AssetO
                     source: entry.source,
                 })
                 .collect(),
-            enum_cpp_form: None,
-            enum_entries: Vec::new(),
-            struct_flags: None,
-            struct_fields: Vec::new(),
-            properties: Vec::new(),
-            row_count: 0,
-            curve_rows: Vec::new(),
-            rows: Vec::new(),
         },
-        DecodedAsset::DataAsset(data_asset) => AssetOutput {
-            tail_bytes: 0,
-            bones: Vec::new(),
-            kind: data_asset_kind(data_asset.class_path.as_str()),
-            object_path: data_asset.object_path.to_string(),
-            class_path: Some(data_asset.class_path.to_string()),
-            object_guid: data_asset.object_guid.map(|guid| guid.to_string()),
-            row_struct: None,
-            parent_tables: Vec::new(),
-            string_table_namespace: None,
-            string_table_entries: Vec::new(),
-            enum_cpp_form: None,
-            enum_entries: Vec::new(),
-            struct_flags: None,
-            struct_fields: Vec::new(),
-            properties: property_outputs(package, &data_asset.properties),
-            row_count: 0,
-            curve_rows: Vec::new(),
-            rows: Vec::new(),
-        },
-        DecodedAsset::UObject(object) => AssetOutput {
-            kind: "UObject",
-            object_path: object.object_path.to_string(),
-            class_path: Some(object.class_path.to_string()),
-            object_guid: object.object_guid.map(|guid| guid.to_string()),
-            row_struct: None,
-            parent_tables: Vec::new(),
-            string_table_namespace: None,
-            string_table_entries: Vec::new(),
-            enum_cpp_form: None,
-            enum_entries: Vec::new(),
-            struct_flags: None,
-            struct_fields: Vec::new(),
-            properties: property_outputs(package, &object.properties),
+        DecodedAsset::DataAsset(data_asset) => {
+            let object = ObjectPropertiesOutput {
+                object_path: data_asset.object_path.to_string(),
+                class_path: data_asset.class_path.to_string(),
+                object_guid: data_asset.object_guid.map(|guid| guid.to_string()),
+                properties: property_outputs(package, &data_asset.properties),
+            };
+            if data_asset.class_path.as_str() == PRIMARY_DATA_ASSET_CLASS {
+                AssetOutput::PrimaryDataAsset(object)
+            } else {
+                AssetOutput::DataAsset(object)
+            }
+        }
+        DecodedAsset::UObject(object) => AssetOutput::UObject {
+            object: ObjectPropertiesOutput {
+                object_path: object.object_path.to_string(),
+                class_path: object.class_path.to_string(),
+                object_guid: object.object_guid.map(|guid| guid.to_string()),
+                properties: property_outputs(package, &object.properties),
+            },
             tail_bytes: object.tail.len(),
-            bones: Vec::new(),
-            row_count: 0,
-            curve_rows: Vec::new(),
-            rows: Vec::new(),
         },
-        DecodedAsset::Skeleton(skeleton) => AssetOutput {
-            kind: "Skeleton",
-            object_path: skeleton.object_path.to_string(),
-            class_path: Some(SKELETON_CLASS.to_owned()),
-            object_guid: skeleton.object_guid.map(|guid| guid.to_string()),
-            row_struct: None,
-            parent_tables: Vec::new(),
-            string_table_namespace: None,
-            string_table_entries: Vec::new(),
-            enum_cpp_form: None,
-            enum_entries: Vec::new(),
-            struct_flags: None,
-            struct_fields: Vec::new(),
-            properties: property_outputs(package, &skeleton.properties),
-            tail_bytes: 0,
+        DecodedAsset::Skeleton(skeleton) => AssetOutput::Skeleton {
+            object: ObjectPropertiesOutput {
+                object_path: skeleton.object_path.to_string(),
+                class_path: SKELETON_CLASS.to_owned(),
+                object_guid: skeleton.object_guid.map(|guid| guid.to_string()),
+                properties: property_outputs(package, &skeleton.properties),
+            },
             bones: skeleton
                 .bones
                 .iter()
@@ -1643,22 +1573,11 @@ fn asset_output_from_decoded(package: &Package, decoded: DecodedAsset) -> AssetO
                     parent_index: bone.parent_index,
                 })
                 .collect(),
-            row_count: 0,
-            curve_rows: Vec::new(),
-            rows: Vec::new(),
         },
-        DecodedAsset::Enum(decoded_enum) => AssetOutput {
-            tail_bytes: 0,
-            bones: Vec::new(),
-            kind: "Enum",
+        DecodedAsset::Enum(decoded_enum) => AssetOutput::Enum {
             object_path: decoded_enum.object_path.to_string(),
-            class_path: Some(USERDEFINEDENUM_CLASS.to_owned()),
-            object_guid: None,
-            row_struct: None,
-            parent_tables: Vec::new(),
-            string_table_namespace: None,
-            string_table_entries: Vec::new(),
-            enum_cpp_form: Some(enum_cpp_form_name(decoded_enum.cpp_form)),
+            class_path: USERDEFINEDENUM_CLASS.to_owned(),
+            enum_cpp_form: enum_cpp_form_name(decoded_enum.cpp_form),
             enum_entries: decoded_enum
                 .entries
                 .iter()
@@ -1668,27 +1587,11 @@ fn asset_output_from_decoded(package: &Package, decoded: DecodedAsset) -> AssetO
                     display_name: entry.display_name.clone(),
                 })
                 .collect(),
-            struct_flags: None,
-            struct_fields: Vec::new(),
-            properties: Vec::new(),
-            row_count: decoded_enum.entries.len(),
-            curve_rows: Vec::new(),
-            rows: Vec::new(),
         },
-        DecodedAsset::Struct(decoded_struct) => AssetOutput {
-            tail_bytes: 0,
-            bones: Vec::new(),
-            kind: "Struct",
+        DecodedAsset::Struct(decoded_struct) => AssetOutput::Struct {
             object_path: decoded_struct.object_path.to_string(),
-            class_path: Some(USERDEFINEDSTRUCT_CLASS.to_owned()),
-            object_guid: None,
-            row_struct: None,
-            parent_tables: Vec::new(),
-            string_table_namespace: None,
-            string_table_entries: Vec::new(),
-            enum_cpp_form: None,
-            enum_entries: Vec::new(),
-            struct_flags: Some(decoded_struct.struct_flags),
+            class_path: USERDEFINEDSTRUCT_CLASS.to_owned(),
+            struct_flags: decoded_struct.struct_flags,
             struct_fields: decoded_struct
                 .fields
                 .iter()
@@ -1700,9 +1603,6 @@ fn asset_output_from_decoded(package: &Package, decoded: DecodedAsset) -> AssetO
                 })
                 .collect(),
             properties: property_outputs(package, &decoded_struct.default_values),
-            row_count: decoded_struct.fields.len(),
-            curve_rows: Vec::new(),
-            rows: Vec::new(),
         },
     }
 }
@@ -1724,14 +1624,6 @@ fn property_outputs(
         .iter()
         .map(|record| PropertyOutput::from_record(record, package))
         .collect()
-}
-
-fn data_asset_kind(class_path: &str) -> &'static str {
-    match class_path {
-        PRIMARY_DATA_ASSET_CLASS => "PrimaryDataAsset",
-        DATA_ASSET_CLASS => "DataAsset",
-        _ => "DataAsset",
-    }
 }
 
 struct EmptySchemas;
@@ -1768,46 +1660,67 @@ struct SoftObjectPathsOutput {
 }
 
 #[derive(Serialize)]
-struct AssetOutput {
-    kind: &'static str,
-    object_path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    class_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    object_guid: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    row_struct: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    parent_tables: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    string_table_namespace: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    string_table_entries: Vec<StringTableEntryOutput>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    enum_cpp_form: Option<&'static str>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    enum_entries: Vec<EnumEntryOutput>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    struct_flags: Option<u32>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    struct_fields: Vec<StructFieldOutput>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    properties: Vec<PropertyOutput>,
-    /// Count of unparsed class-specific bytes retained after the property stream
-    /// (e.g. a `StaticMesh`/`Texture2D` binary tail). Omitted when zero.
-    #[serde(skip_serializing_if = "is_zero_u64")]
-    tail_bytes: u64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    bones: Vec<BoneOutput>,
-    row_count: usize,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    curve_rows: Vec<CurveRowOutput>,
-    rows: Vec<RowOutput>,
+#[serde(tag = "kind")]
+enum AssetOutput {
+    DataTable(DataTableOutput),
+    CompositeDataTable(DataTableOutput),
+    CurveTable {
+        object_path: String,
+        class_path: String,
+        properties: Vec<PropertyOutput>,
+        row_count: usize,
+        curve_rows: Vec<CurveRowOutput>,
+    },
+    StringTable {
+        object_path: String,
+        class_path: String,
+        string_table_namespace: String,
+        string_table_entries: Vec<StringTableEntryOutput>,
+    },
+    DataAsset(ObjectPropertiesOutput),
+    PrimaryDataAsset(ObjectPropertiesOutput),
+    UObject {
+        #[serde(flatten)]
+        object: ObjectPropertiesOutput,
+        tail_bytes: u64,
+    },
+    Skeleton {
+        #[serde(flatten)]
+        object: ObjectPropertiesOutput,
+        bones: Vec<BoneOutput>,
+    },
+    Enum {
+        object_path: String,
+        class_path: String,
+        enum_cpp_form: &'static str,
+        enum_entries: Vec<EnumEntryOutput>,
+    },
+    Struct {
+        object_path: String,
+        class_path: String,
+        struct_flags: u32,
+        struct_fields: Vec<StructFieldOutput>,
+        properties: Vec<PropertyOutput>,
+    },
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero_u64(value: &u64) -> bool {
-    *value == 0
+#[derive(Serialize)]
+struct ObjectPropertiesOutput {
+    object_path: String,
+    class_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    object_guid: Option<String>,
+    properties: Vec<PropertyOutput>,
+}
+
+#[derive(Serialize)]
+struct DataTableOutput {
+    object_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_struct: Option<String>,
+    parent_tables: Vec<String>,
+    row_count: usize,
+    rows: Vec<RowOutput>,
 }
 
 #[derive(Serialize)]
@@ -1819,6 +1732,7 @@ struct BoneOutput {
 #[derive(Serialize)]
 struct EnumEntryOutput {
     name: String,
+    #[serde(serialize_with = "serialize_decimal")]
     value: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     display_name: Option<String>,
@@ -1849,7 +1763,9 @@ struct CurveRowOutput {
 
 #[derive(Serialize)]
 struct CurveKeyOutput {
+    #[serde(serialize_with = "serialize_f32")]
     time: f32,
+    #[serde(serialize_with = "serialize_f32")]
     value: f32,
 }
 
@@ -1871,75 +1787,11 @@ struct PropertyOutput {
 impl PropertyOutput {
     fn from_record(record: &PropertyRecord, package: &Package) -> Self {
         let value = match &record.value {
-            PropertyValue::Bool(value) => PropertyValueOutput::Bool { value: *value },
-            PropertyValue::Int(value) => PropertyValueOutput::Int { value: *value },
-            PropertyValue::UInt(value) => PropertyValueOutput::Uint { value: *value },
-            PropertyValue::Float(value) => PropertyValueOutput::Float { value: *value },
-            PropertyValue::Double(value) => PropertyValueOutput::Double { value: *value },
-            PropertyValue::Name(name) => PropertyValueOutput::Name {
-                value: resolve_name_or_placeholder(package, *name),
-            },
-            PropertyValue::Enum(name) => PropertyValueOutput::Enum {
-                value: resolve_name_or_placeholder(package, *name),
-            },
-            PropertyValue::String(value) => PropertyValueOutput::String {
-                value: value.clone(),
-            },
-            PropertyValue::Text(text) => text_value_output(text),
-            PropertyValue::Vector(vector) => PropertyValueOutput::Vector {
-                x: vector.x,
-                y: vector.y,
-                z: vector.z,
-            },
-            PropertyValue::IntPoint(point) => PropertyValueOutput::IntPoint {
-                x: point.x,
-                y: point.y,
-            },
-            PropertyValue::DataTableRowHandle(handle) => PropertyValueOutput::DataTableRowHandle {
-                table_object_path: resolve_object_ref(package, handle.table),
-                row_name: resolve_name_or_placeholder(package, handle.row_name),
-            },
-            PropertyValue::ObjectRef(index) => PropertyValueOutput::ObjectRef {
-                value: resolve_object_ref(package, *index),
-            },
-            PropertyValue::Guid(guid) => PropertyValueOutput::Guid {
-                value: guid.to_string(),
-            },
-            PropertyValue::SoftObjectPath(path) => PropertyValueOutput::SoftObjectPath {
-                value: path.clone(),
-            },
-            PropertyValue::Array(values) => PropertyValueOutput::Array {
-                values: values
-                    .iter()
-                    .map(|value| value_output(package, value))
-                    .collect(),
-            },
-            PropertyValue::Set(values) => PropertyValueOutput::Set {
-                values: values
-                    .iter()
-                    .map(|value| value_output(package, value))
-                    .collect(),
-            },
-            PropertyValue::Map(entries) => PropertyValueOutput::Map {
-                entries: entries
-                    .iter()
-                    .map(|entry| MapEntryOutput {
-                        key: value_output(package, &entry.key),
-                        value: value_output(package, &entry.value),
-                    })
-                    .collect(),
-            },
-            PropertyValue::Struct(stream) => PropertyValueOutput::Struct {
-                properties: stream
-                    .records
-                    .iter()
-                    .map(|record| PropertyOutput::from_record(record, package))
-                    .collect(),
-            },
             PropertyValue::Raw { reason } => PropertyValueOutput::Raw {
                 reason: render_raw_reason(reason),
                 size: record.payload.len(),
             },
+            value => value_output(package, value),
         };
         Self {
             name: resolve_name_or_placeholder(package, record.name),
@@ -1962,15 +1814,19 @@ enum PropertyValueOutput {
         value: bool,
     },
     Int {
+        #[serde(serialize_with = "serialize_decimal")]
         value: i64,
     },
     Uint {
+        #[serde(serialize_with = "serialize_decimal")]
         value: u64,
     },
     Float {
+        #[serde(serialize_with = "serialize_f32")]
         value: f32,
     },
     Double {
+        #[serde(serialize_with = "serialize_f64")]
         value: f64,
     },
     Name {
@@ -1991,8 +1847,11 @@ enum PropertyValueOutput {
         key: Option<String>,
     },
     Vector {
+        #[serde(serialize_with = "serialize_f64")]
         x: f64,
+        #[serde(serialize_with = "serialize_f64")]
         y: f64,
+        #[serde(serialize_with = "serialize_f64")]
         z: f64,
     },
     IntPoint {
@@ -2028,6 +1887,39 @@ enum PropertyValueOutput {
         reason: String,
         size: u64,
     },
+}
+
+fn serialize_decimal<T: std::fmt::Display, S: serde::Serializer>(
+    value: &T,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(value)
+}
+
+fn serialize_f32<S: serde::Serializer>(value: &f32, serializer: S) -> Result<S::Ok, S::Error> {
+    match special_float(f64::from(*value)) {
+        Some(value) => serializer.serialize_str(value),
+        None => serializer.serialize_f32(*value),
+    }
+}
+
+fn serialize_f64<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    match special_float(*value) {
+        Some(value) => serializer.serialize_str(value),
+        None => serializer.serialize_f64(*value),
+    }
+}
+
+fn special_float(value: f64) -> Option<&'static str> {
+    if value.is_nan() {
+        Some("nan")
+    } else if value == f64::INFINITY {
+        Some("infinity")
+    } else if value == f64::NEG_INFINITY {
+        Some("-infinity")
+    } else {
+        None
+    }
 }
 
 fn value_output(package: &Package, value: &PropertyValue) -> PropertyValueOutput {
@@ -2226,23 +2118,39 @@ impl From<TableLocation> for TableOutput {
 }
 
 #[derive(Serialize)]
-struct ErrorOutput {
+struct ErrorOutput<T = u64> {
     schema_version: u32,
     status: &'static str,
     path: String,
     kind: &'static str,
     message: String,
     field: Option<String>,
-    offset: Option<u64>,
+    offset: Option<T>,
 }
 
 impl ErrorOutput {
+    fn for_inspection(self) -> ErrorOutput<String> {
+        ErrorOutput {
+            schema_version: INSPECTION_SCHEMA_VERSION,
+            status: self.status,
+            path: self.path,
+            kind: self.kind,
+            message: self.message,
+            field: self.field,
+            offset: self.offset.map(|offset| offset.to_string()),
+        }
+    }
+
     fn io(path: String, message: String) -> Self {
+        Self::new(path, "io", message)
+    }
+
+    fn new(path: String, kind: &'static str, message: String) -> Self {
         Self {
-            schema_version: SCHEMA_VERSION,
+            schema_version: LEGACY_ERROR_SCHEMA_VERSION,
             status: "error",
             path,
-            kind: "io",
+            kind,
             message,
             field: None,
             offset: None,
@@ -2258,7 +2166,7 @@ impl ErrorOutput {
             PackageErrorKind::UnsupportedCapability => "unsupported_capability",
         };
         Self {
-            schema_version: SCHEMA_VERSION,
+            schema_version: LEGACY_ERROR_SCHEMA_VERSION,
             status: "error",
             path,
             kind,
@@ -2269,15 +2177,15 @@ impl ErrorOutput {
     }
 }
 
-const USAGE: &str = "Usage: uasset <inspect|authoring|catalog> <path> [--format text|json]";
+const USAGE: &str = "Usage: uasset <inspect|authoring|catalog> <path> [options]\nRun 'uasset help' for command options.";
 
 const HELP: &str = "\
 uasset - inspect classic Unreal Engine asset packages
 
 Usage:
-  uasset inspect <path|-> [--format text|json]
-  uasset authoring <path|-> --format json
-  uasset catalog <project-root> [--format json] [--concurrency <count>]
+  uasset inspect <path|-> [--format text|json] [--max-input-bytes <bytes>]
+  uasset authoring <path|-> --format json [--max-input-bytes <bytes>]
+  uasset catalog <project-root> [--format json] [--concurrency <count>] [--cache <path>]
   uasset help
   uasset version
 
@@ -2285,6 +2193,11 @@ Commands:
   inspect    Parse one package and emit decoded assets.
   authoring  Emit the versioned Unreal authoring snapshot for one DataTable package.
   catalog    Discover saved DataTables beneath one Unreal project in a single process.
+
+Input limits:
+  inspect and authoring accept files and stdin up to 268435456 bytes (256 MiB) by default.
+  Use --max-input-bytes to override that limit. Parser allocation limits are separate.
+  Catalog caches larger than 256 MiB or with invalid contents are treated as cache misses.
 
 Output contract:
   stdout     Successful result only.
@@ -2299,7 +2212,7 @@ Exit codes:
   4          Input/output failure
   5          Internal output failure
   6          Partial authoring or inspection result
-  7          Parser resource limit exceeded
+  7          Input or parser resource limit exceeded
   64         Invalid command-line usage
 ";
 
@@ -2319,6 +2232,8 @@ mod command_tests {
             Command::Inspect(InspectOptions {
                 input: Input::File(PathBuf::from("asset.uasset")),
                 format: OutputFormat::Json,
+                max_input_bytes: ArchiveLimits::default().max_allocation_bytes,
+                trace_stderr: false,
             })
         );
     }
@@ -2351,6 +2266,7 @@ mod command_tests {
                 project_root: PathBuf::from("project"),
                 format: OutputFormat::Json,
                 concurrency: 3,
+                trace_stderr: false,
             })
         );
     }
@@ -2390,8 +2306,99 @@ mod command_tests {
             Command::Inspect(InspectOptions {
                 input: Input::Stdin,
                 format: OutputFormat::Text,
+                max_input_bytes: ArchiveLimits::default().max_allocation_bytes,
+                trace_stderr: false,
             })
         );
+    }
+
+    #[test]
+    fn parses_input_limit_overrides() {
+        let inspect = Command::parse(
+            ["inspect", "--max-input-bytes=17", "-"]
+                .map(Into::into)
+                .to_vec(),
+        )
+        .unwrap();
+        let authoring = Command::parse(
+            ["authoring", "-", "--max-input-bytes", "17", "--format=json"]
+                .map(Into::into)
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect,
+            Command::Inspect(InspectOptions {
+                max_input_bytes: 17,
+                ..
+            })
+        ));
+        assert!(matches!(
+            authoring,
+            Command::Authoring(InspectOptions {
+                max_input_bytes: 17,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_input_limit_overrides() {
+        for option in [
+            "--max-input-bytes",
+            "--max-input-bytes=",
+            "--max-input-bytes=0",
+            "--max-input-bytes=-1",
+            "--max-input-bytes=1KiB",
+            "--max-input-bytes=18446744073709551615",
+        ] {
+            let error =
+                Command::parse(vec!["inspect".into(), "-".into(), option.into()]).unwrap_err();
+            assert!(
+                error.starts_with("--max-input-bytes requires an integer"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_read_accepts_an_exact_fit() {
+        let input = [42; 9001];
+        let bytes = read_bounded(input.as_slice(), input.len()).unwrap();
+        assert_eq!(bytes, input);
+        assert_eq!(bytes.capacity(), input.len());
+    }
+
+    #[test]
+    fn bounded_read_consumes_only_one_byte_past_limit() {
+        let mut reader = io::Cursor::new([42; 9100]);
+        assert!(matches!(
+            read_bounded(&mut reader, 9001),
+            Err(InputError::LimitExceeded(9001))
+        ));
+        assert_eq!(reader.position(), 9002);
+    }
+
+    #[test]
+    fn catalog_cache_accepts_exact_limit_and_ignores_oversized_or_corrupt_data() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            env::temp_dir().join(format!("uasset-cache-{}-{unique}.json", std::process::id()));
+        // Trailing whitespace keeps the oversized input valid JSON.
+        let contents = b"{\"entries\":[],\"version\":1} ";
+        fs::write(&path, contents).unwrap();
+        let exact = load_catalog_cache(Some(&path), contents.len());
+        let oversized = load_catalog_cache(Some(&path), contents.len() - 1);
+        fs::write(&path, b"{").unwrap();
+        let corrupt = load_catalog_cache(Some(&path), contents.len());
+        fs::remove_file(path).unwrap();
+
+        assert!(exact.is_some());
+        assert!(oversized.is_none());
+        assert!(corrupt.is_none());
     }
 
     #[test]
@@ -2400,3 +2407,7 @@ mod command_tests {
         assert_eq!(error, "inspect accepts exactly one input");
     }
 }
+
+#[cfg(test)]
+#[path = "uasset/inspection_tests.rs"]
+mod inspection_tests;
