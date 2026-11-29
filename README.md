@@ -1,3 +1,5 @@
+moved to https://github.com/ue-shed/ue-shed
+
 # UE Shed
 
 **External tools for Unreal Engine development.**
